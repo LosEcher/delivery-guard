@@ -24,9 +24,10 @@ jobs:
           - os: ubuntu-22.04
             target: aarch64-unknown-linux-gnu
             suffix: linux-aarch64
-            apt: gcc-aarch64-linux-gnu qemu-user-static
+            apt: gcc-aarch64-linux-gnu qemu-user-static libc6-arm64-cross
             linker: aarch64-linux-gnu-gcc
             qemu: qemu-aarch64-static
+            qemu_prefix: /usr/aarch64-linux-gnu
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-musl
             suffix: linux-x86_64-musl
@@ -102,6 +103,7 @@ jobs:
           if [ "${{ runner.os }}" = "Windows" ]; then ext=".exe"; fi
           qemu=""
           if [ -n "${{ matrix.qemu }}" ]; then qemu="${{ matrix.qemu }}"; fi
+          if [ -n "${{ matrix.qemu_prefix }}" ]; then export QEMU_LD_PREFIX="${{ matrix.qemu_prefix }}"; fi
           for tool in $TOOLS; do
             src="target/${{ matrix.target }}/dist/${tool}${ext}"
             asset="${tool}-${{ matrix.suffix }}${ext}"
