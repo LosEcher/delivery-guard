@@ -24,20 +24,21 @@ jobs:
           - os: ubuntu-22.04
             target: aarch64-unknown-linux-gnu
             suffix: linux-aarch64
-            apt: gcc-aarch64-linux-gnu
+            apt: gcc-aarch64-linux-gnu qemu-user-static
             linker: aarch64-linux-gnu-gcc
             qemu: qemu-aarch64-static
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-musl
             suffix: linux-x86_64-musl
-            apt: musl-tools
-            linker: musl-gcc
+            apt: ""
+            linker: ""
           - os: ubuntu-22.04
             target: aarch64-unknown-linux-musl
             suffix: linux-aarch64-musl
-            apt: qemu-user-static
+            apt: gcc-aarch64-linux-gnu qemu-user-static
             linker: rust-lld
             rustflags: -C link-self-contained=yes
+            cc_env: aarch64-linux-gnu-gcc
             qemu: qemu-aarch64-static
           - os: windows-2022
             target: x86_64-pc-windows-msvc
@@ -81,6 +82,9 @@ jobs:
           echo "${var}=${{ matrix.linker }}" >> "$GITHUB_ENV"
           if [ -n "${{ matrix.rustflags }}" ]; then
             echo "CARGO_TARGET_$(echo '${{ matrix.target }}' | tr 'a-z-' 'A-Z_')_RUSTFLAGS=${{ matrix.rustflags }}" >> "$GITHUB_ENV"
+          fi
+          if [ -n "${{ matrix.cc_env }}" ]; then
+            echo "CC_$(echo '${{ matrix.target }}' | tr '-' '_')=${{ matrix.cc_env }}" >> "$GITHUB_ENV"
           fi
 
       - name: Build release binaries
