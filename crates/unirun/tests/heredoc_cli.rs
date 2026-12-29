@@ -99,6 +99,7 @@ fn run_refuses_risky_heredoc_and_runs_nothing() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn run_allow_really_runs_the_same_command() {
     let target = temp_path("allowed");
@@ -109,6 +110,7 @@ fn run_allow_really_runs_the_same_command() {
     let _ = std::fs::remove_file(&target);
 }
 
+#[cfg(unix)]
 #[test]
 fn run_warn_runs_and_says_why() {
     let target = temp_path("warned");
