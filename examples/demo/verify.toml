@@ -1,0 +1,20 @@
+[meta]
+name = "demo delivery contract"
+
+[[check]]
+name = "library exports add"
+type = "file"
+path = "src/lib.rs"
+contains = "pub fn add"
+
+[[check]]
+name = "manifest names the crate"
+type = "file"
+path = "Cargo.toml"
+regex = '(?m)^name[ \t]*=[ \t]*"demo"$'
+
+[[check]]
+name = "unit tests pass in a clean sandbox"
+type = "cmd"
+cmd = "cargo test --quiet"
+exit = 0

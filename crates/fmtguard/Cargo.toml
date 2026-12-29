@@ -1,0 +1,35 @@
+[package]
+name = "fmtguard"
+version = "0.4.2"
+edition = "2021"
+description = "Scoped, gated Rust formatting for AI agents and incremental workflows. Never let the formatter decide the scope: you decide, fmtguard executes, gates validate."
+license = "MIT"
+repository = "https://github.com/LosEcher/delivery-guard"
+keywords = ["rustfmt", "formatting", "agent", "safe", "diff"]
+categories = ["development-tools", "command-line-utilities"]
+# `cargo publish` runs `cargo package` on the working tree, so internal notes and
+# the fleet's profile scripts would otherwise ship inside the published crate.
+# `docs/AGENT-GUIDE.md` is deliberately kept: the README links to it, and a
+# published crate whose own README points at a missing file is worse than a few
+# extra kilobytes.
+# `.rustopt/` is this checkout's build-harness run ledger. It is already
+# gitignored; the entry below is belt-and-braces so it can never ride along in
+# the published crate even if the ignore is dropped (verified with
+# `cargo package --list`).
+exclude = [
+    "docs/FEEDBACK.md",
+    "docs/ITERATION-CANDIDATES-2026-10-07.md",
+    "docs/P1B-RANGE-ENGINE-DESIGN.md",
+    "scripts/",
+    ".github/",
+    ".rustopt/",
+]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+similar = "2"
+
+[[bin]]
+name = "fmtguard"
+path = "src/main.rs"

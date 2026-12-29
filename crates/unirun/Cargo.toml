@@ -1,0 +1,56 @@
+[package]
+name = "unirun"
+version = "0.5.0"
+edition = "2021"
+# Verified by `cargo +1.88.0 check --all-targets` and gated in CI (msrv job).
+# Drivers: `usize::is_multiple_of` (1.87) and `<[T]>::as_chunks` (1.88).
+rust-version = "1.88"
+description = "Cross-platform command execution normalization for AI agents — one command spec in, one normalized result out, on any platform."
+license = "MIT"
+repository = "https://github.com/LosEcher/delivery-guard"
+keywords = ["exec", "cross-platform", "agent", "mcp", "normalization"]
+categories = ["command-line-utilities", "development-tools"]
+# `cargo package` includes untracked-but-not-ignored files, and `cargo publish`
+# runs on the working tree, so anything internal that is committed (or merely
+# lying around) reaches the published payload. Everything excluded here is
+# fleet-internal — a cross-repo execution audit, agent instructions, the fleet
+# profile scripts, CI config — and none of it is needed to build or use the
+# crate. `scripts/bench.sh` stays: the README points at it. `scripts/miri-pure-core.sh`
+# is excluded because it is a development gate — it probes ~/.cargo and a Miri
+# sysroot and asserts this repo's own test floor, so a consumer has no use for it.
+exclude = ["docs/", "scripts/apply-build-profile.sh", "scripts/clean-build-artifacts.sh", "scripts/miri-pure-core.sh", "AGENTS.md", ".github/"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2"
+toml = "0.8"
+base64 = "0.22"
+# Legacy code-page decoding (CP936/GBK, CP950/Big5, CP1252). PowerShell 5.1
+# writes stderr through the OEM page even with the golden recipe applied, and
+# Windows OpenSSH answers with GBK error text — labelling those bytes
+# `utf-8-lossy` throws the text away. CP437/CP850 (OEM) are not in the
+# Encoding Standard, so those two tables live in `src/encoding.rs`.
+# Measured cost, `--profile dist` on this M1: 872,224 B (0.4.0) → 1,037,568 B
+# with just the tables (+165 KB, +19%), and 1,087,536 B at 0.5.0 with the rest of
+# P5. Accepted because the README's "why" section promises GBK and the promise
+# was not true; revisit if `dist` size becomes a constraint on the smallest
+# target.
+encoding_rs = "0.8"
+psrp-rs = { version = "1", optional = true }
+winrm-rs = { version = "1", optional = true }
+
+[[bin]]
+name = "unirun"
+path = "src/main.rs"
+
+[features]
+default = []
+winrm = ["dep:psrp-rs", "dep:winrm-rs"]
+
+[dev-dependencies]
+criterion = "0.5"
+
+[[bench]]
+name = "exec_bench"
+harness = false

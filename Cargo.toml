@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+exclude = ["examples/demo"]
+members = [
+    "crates/sandbox-run",
+    "crates/fmtguard",
+    "crates/verify-gate",
+    "crates/unirun",
+]
+
+# Keep the per-crate behaviour documented in each crate's manifest: release is
+# cargo's default (fast builds, what `cargo install` lands on); dist is only
+# paid at tag time by the release workflow.
+[profile.release]
+# Intentionally empty: cargo defaults.
+
+[profile.dist]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+
+[profile.dev]
+incremental = false

@@ -1,0 +1,61 @@
+# AGENTS.md template — delivery-guard
+
+Copy the block below into your repository's `AGENTS.md` (or merge it into the
+existing agent instructions). Replace `origin/main` with your default branch if
+it differs.
+
+---
+
+## Delivery gates (required before reporting a task complete)
+
+All commands follow the same exit contract: `0` pass, `1` failed verdict,
+`2` could not judge. **Never turn `2` into `1` or `0`.**
+
+1. **Format only your hunks** — never `cargo fmt --all` / `cargo fmt` on the
+   whole workspace.
+
+   ```sh
+   fmtguard --scope-from-git --base origin/main --emit patch
+   fmtguard --scope-from-git --base origin/main --apply
+   ```
+
+   Exit `1` means a gate (scope/budget/diff ratio/whitespace) rejected the
+   patch: narrow your edit, do not widen the scope.
+
+2. **Verify in isolation** — do not run builds/tests in the dirty main tree.
+
+   ```sh
+   sandbox-run --scope-from-git --base origin/main -- cargo test
+   ```
+
+   Exit `1` = the command failed in a clean mirror of your working state.
+   Exit `2` = the sandbox could not be set up (fix the environment).
+
+3. **Assert the delivery contract** (if the repo has `verify.toml`):
+
+   ```sh
+   verify-gate verify.toml
+   ```
+
+   A command that exits `0` is not proof; only `verify-gate` exit `0` means the
+   manifest passed. If the tool reports `inconclusive` / `env_missing`, report
+   that as an environment problem (`2`), not as a passing check.
+
+4. **Cross-platform commands** — when a command must behave identically on
+   macOS, Linux, Windows or over SSH, run it through `unirun` and act on the
+   JSON fields (`exit_code`, `error_class`, `hint`, `timed_out`), not on raw
+   shell text.
+
+## Reporting format
+
+Report each gate with its tool name, exit code and verdict, for example:
+
+```
+fmtguard: ok (exit 0)
+sandbox-run: pass (exit 0)
+verify-gate: pass (exit 0, 3 checks)
+unirun: exit_code=0
+```
+
+If any step exited `1` or `2`, say so explicitly and do not claim the task is
+complete.

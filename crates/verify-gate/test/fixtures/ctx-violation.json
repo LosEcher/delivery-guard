@@ -1,0 +1,13 @@
+{
+  "profile": "headless",
+  "workspace": "/path/to/workspace",
+  "retries": { "llm_request": 7, "tool_call": 1 },
+  "tool_calls": [
+    { "name": "deploy_release", "args": "{\"env\":\"prod\"}", "ts": "2026-08-23T12:00:01Z" },
+    { "name": "bash", "args": "systemctl restart app", "ts": "2026-08-23T12:00:02Z" }
+  ],
+  "outputs": [
+    { "tool": "bash", "text": "token=sk-DUMMY00000000000000000000" }
+  ],
+  "cmd_lines": ["systemctl restart app"]
+}
