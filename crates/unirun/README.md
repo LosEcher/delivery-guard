@@ -262,7 +262,7 @@ collect output later:
 $ unirun bg start 'pnpm build' --label web-build
 session 862718cd5514c7ea4d380 started (pid 12345) — web-build
 
-$ unirun bg status 862718cd5514c7ea4d380          # running | completed | timed_out | aborted | …
+$ unirun bg status 862718cd5514c7ea4d380          # running | draining | completed | timed_out | aborted | …
 $ unirun bg wait 862718cd5514c7ea4d380 --timeout 300 --json
 $ unirun bg output 862718cd5514c7ea4d380 --tail 65536
 $ unirun bg output 862718cd5514c7ea4d380 --since 0            # then --since <next_cursor>
@@ -279,6 +279,37 @@ never rotated, so `--since <cursor>` is stable: the JSON result carries
 same `cursor`. The same API is exposed
 as MCP `session.*` tools. Exit-code contract for `bg wait` mirrors the CLI:
 completed rc mirrors the child, timed out 124, aborted/killed 130.
+
+**Exit and drain are two durable facts, not one write.** When exec observes
+the child exit (or finishes the timeout/abort tree-kill) it calls the runner's
+exit hook and the runner writes `exit.json` atomically (`exit_code` may be
+null, `signal` when reported, `timed_out`/`aborted`, `ended_at`,
+`exit_code_confidence`) **before** the bounded `drain_ms` window starts. After
+the drain the runner writes `.drained` (`drain_timeout`, `truncated`,
+`truncated_log`, `log_write_failed`, `drained_at`), and only with both facts
+present does it publish the terminal `state.json`.
+
+The drain stays bounded even when a descendant keeps writing after the direct
+child exited: once exec returns, the runner's log thread checks its stop flag
+on every iteration and flushes only a fixed time/chunk budget of already-queued
+output before exiting, so `.drained` is still written promptly instead of
+waiting for the pipe to reach EOF. If that budget runs out while queued output
+is still waiting to be written, the lost log output is **not silent**:
+`truncated_log` is set (in both `state.json` and `.drained`) and a hint names
+the post-drain flush budget, even when the exec drain itself completed normally
+(`drain_timeout: false`).
+
+Read states accordingly: `running` → `draining` (exit observed, drain still
+in progress; non-terminal, `exit_code` already readable, `drained: false`,
+`drain_pending: true`) → `completed`/`failed`/`timed_out`/`aborted` (drain
+recorded; `drain_timeout`/`truncated_log` are the bounded-drain flags). If the
+runner disappears after `exit.json` but before `.drained`, the status is
+synthesized from the exit fact with `drain_pending: true`, `drained: false`,
+the exit code preserved, and a hint that the output may be incomplete — it is
+never reported as a clean `completed`. `.drained` without `exit.json` is
+abnormal and reads as `interrupted`, never `completed`. Sessions written
+before these files existed (only `state.json`, no new fields) stay readable
+with their original meaning.
 
 ### Remote execution (SSH)
 

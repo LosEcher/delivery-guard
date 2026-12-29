@@ -21,6 +21,7 @@ use crate::probe::which;
 use crate::process_identity::{self, ExpectedIdentity, IdentityVerdict};
 use crate::spec::{ExecKind, ExecResult, ExecSpec, ExitCodeConfidence, KillStatus, Shell};
 use crate::taxonomy::classify_with_maps;
+use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -112,7 +113,7 @@ pub struct StreamChunk {
 
 /// Run a command/script and return the normalized result (buffered).
 pub fn run(spec: &ExecSpec) -> ExecResult {
-    run_inner(spec, &ABORT, None)
+    run_inner(spec, &ABORT, None, None)
 }
 
 /// Run and stream decoded output chunks as they arrive. `tx` receives
@@ -122,7 +123,45 @@ pub fn run(spec: &ExecSpec) -> ExecResult {
 /// protocol streaming (ACP). When the receiver is dropped, streaming silently
 /// degrades to buffered mode.
 pub fn run_streaming(spec: &ExecSpec, tx: mpsc::Sender<StreamChunk>) -> ExecResult {
-    run_inner(spec, &ABORT, Some(tx))
+    run_inner(spec, &ABORT, Some(tx), None)
+}
+
+/// What was observed at the **moment the child exited or was terminated** —
+/// before any post-exit drain. Emitted by [`run_streaming_with_exit_hook`].
+///
+/// `exit_code` is the observed status (`None` when the process was terminated
+/// without one, e.g. by a signal or on timeout/abort); `signal` is recorded
+/// when the platform reports one. `ended_at` is milliseconds since the Unix
+/// epoch. `exit_code_confidence` follows [`ExitCodeConfidence`]'s existing
+/// meaning for this run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExitFact {
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
+    pub ended_at: u64,
+    pub timed_out: bool,
+    pub aborted: bool,
+    pub exit_code_confidence: ExitCodeConfidence,
+}
+
+/// Streaming run that also reports the exit fact **synchronously, before the
+/// bounded drain begins**.
+///
+/// The callback runs on the execution thread immediately after the child is
+/// observed to have exited (or after a timeout/abort tree-kill completed) and
+/// before the post-exit drain deadline starts. That is the point a background
+/// session must persist the exit fact: a crash during the drain can no longer
+/// lose it. [`run_streaming`] is unchanged and calls no hook.
+pub fn run_streaming_with_exit_hook<F>(
+    spec: &ExecSpec,
+    tx: mpsc::Sender<StreamChunk>,
+    on_exit: F,
+) -> ExecResult
+where
+    F: FnOnce(ExitFact) + 'static,
+{
+    run_inner(spec, &ABORT, Some(tx), Some(Box::new(on_exit)))
 }
 
 /// Run with a **caller-owned** abort flag.
@@ -132,7 +171,7 @@ pub fn run_streaming(spec: &ExecSpec, tx: mpsc::Sender<StreamChunk>) -> ExecResu
 /// as the process-wide SIGINT flag, and the tree is killed exactly as it is for
 /// a timeout. `ExecResult.aborted` reports which happened.
 pub fn run_with_abort(spec: &ExecSpec, abort: &AtomicBool) -> ExecResult {
-    run_inner(spec, abort, None)
+    run_inner(spec, abort, None, None)
 }
 
 /// Streaming variant with a caller-owned abort flag (per-session cancel,
@@ -142,7 +181,7 @@ pub fn run_with_abort_streaming(
     abort: &AtomicBool,
     tx: Option<mpsc::Sender<StreamChunk>>,
 ) -> ExecResult {
-    run_inner(spec, abort, tx)
+    run_inner(spec, abort, tx, None)
 }
 
 /// Run a command/script and return the normalized result.
@@ -150,6 +189,7 @@ fn run_inner(
     spec: &ExecSpec,
     abort: &AtomicBool,
     tx: Option<mpsc::Sender<StreamChunk>>,
+    exit_hook: Option<Box<dyn FnOnce(ExitFact)>>,
 ) -> ExecResult {
     let start = Instant::now();
     // Every child receives a random generation token: embedded in its command
@@ -316,6 +356,20 @@ fn run_inner(
         }
     }
 
+    // The exit/termination fact is complete here. Publish it BEFORE the
+    // bounded drain starts so a caller that persists state (background
+    // sessions) records the exit even if it dies mid-drain.
+    if let Some(hook) = exit_hook {
+        hook(ExitFact {
+            exit_code,
+            signal,
+            ended_at: now_millis(),
+            timed_out,
+            aborted,
+            exit_code_confidence: exit_code_confidence_for(spec, exit_code, &shell),
+        });
+    }
+
     // Bounded drain: the child is gone, but a grandchild may still hold the
     // pipe. Wait for the readers, but never forever.
     // One budget for both streams: a grandchild that holds the pipes holds
@@ -386,13 +440,30 @@ fn run_inner(
 /// still leave `0` behind. A non-zero status is itself the evidence (something
 /// deliberately set it), so only zero is unverifiable.
 fn local_exit_code_confidence(spec: &ExecSpec, result: &ExecResult) -> ExitCodeConfidence {
-    if spec.direct.is_some() || result.exit_code != Some(0) {
+    exit_code_confidence_for(spec, result.exit_code, &result.shell_used)
+}
+
+/// Same rule as [`local_exit_code_confidence`], usable at exit-observation
+/// time when only the exit code and shell are known (before classification).
+fn exit_code_confidence_for(
+    spec: &ExecSpec,
+    exit_code: Option<i32>,
+    shell_used: &str,
+) -> ExitCodeConfidence {
+    if spec.direct.is_some() || exit_code != Some(0) {
         return ExitCodeConfidence::Observed;
     }
-    match result.shell_used.as_str() {
+    match shell_used {
         "powershell" | "pwsh" => ExitCodeConfidence::Unknown,
         _ => ExitCodeConfidence::Observed,
     }
+}
+
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// Resolve which shell to use: explicit wins, else kind/extension-aware default.
@@ -988,6 +1059,88 @@ mod tests {
             elapsed < std::time::Duration::from_millis(3_000),
             "must not wait for the grandchild: {elapsed:?}"
         );
+    }
+
+    /// The exit hook must fire at exit, before the drain window ends.
+    /// Deterministic proof: the grandchild holds the pipe until the hook
+    /// creates the marker file. If the hook ran only after the drain, the
+    /// drain would have to time out first (`drain_timeout == true`).
+    #[cfg(unix)]
+    #[test]
+    fn exit_hook_runs_before_the_drain_finishes() {
+        let _guard = spawn_serial();
+        let marker = std::env::temp_dir().join(format!(
+            "unirun-exit-hook-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&marker);
+        let command = format!(
+            "(while [ ! -f '{}' ]; do sleep 0.02; done) & echo started",
+            marker.display()
+        );
+        let mut spec = sh_ok(&command);
+        spec.drain_ms = 3_000;
+
+        let (tx, _rx) = mpsc::channel();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let seen_hook = seen.clone();
+        let marker_hook = marker.clone();
+        let r = run_streaming_with_exit_hook(&spec, tx, move |fact| {
+            std::fs::write(&marker_hook, b"hook-fired").unwrap();
+            *seen_hook.lock().unwrap() = Some(fact);
+        });
+
+        let fact = seen
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the exit hook must have been called");
+        assert_eq!(fact.exit_code, Some(0), "{fact:?}");
+        assert!(!fact.timed_out && !fact.aborted, "{fact:?}");
+        assert_eq!(fact.exit_code_confidence, ExitCodeConfidence::Observed);
+        assert!(fact.ended_at > 0);
+        assert!(
+            !r.drain_timeout,
+            "the grandchild releases the pipe only after the hook fires; a hook \
+             delayed until after the drain would have timed out: {r:?}"
+        );
+        assert!(marker.exists());
+        let _ = std::fs::remove_file(&marker);
+    }
+
+    /// A terminated run reports the termination fact through the hook too:
+    /// timeout is set, there is no exit code, and it is the same shape the
+    /// final `ExecResult` carries.
+    #[cfg(unix)]
+    #[test]
+    fn exit_hook_reports_a_timeout_termination() {
+        let _guard = spawn_serial();
+        let mut spec = sh_ok("sleep 30");
+        spec.timeout_ms = 150;
+        spec.grace_ms = 500;
+        spec.drain_ms = 1_000;
+        let (tx, _rx) = mpsc::channel();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let seen_hook = seen.clone();
+        let r = run_streaming_with_exit_hook(&spec, tx, move |fact| {
+            *seen_hook.lock().unwrap() = Some(fact);
+        });
+        let fact = seen
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the exit hook must have been called");
+        assert!(fact.timed_out, "{fact:?}");
+        assert!(!fact.aborted, "{fact:?}");
+        assert_eq!(fact.exit_code, None, "{fact:?}");
+        assert_eq!(fact.exit_code, r.exit_code);
+        assert_eq!(fact.timed_out, r.timed_out);
+        assert_eq!(fact.aborted, r.aborted);
+        assert!(r.timed_out);
     }
 
     /// The normal path is unaffected: EOF arrives, nothing is flagged, and the

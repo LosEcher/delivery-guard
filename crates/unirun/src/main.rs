@@ -713,6 +713,7 @@ fn cmd_ssh_detach(script: &str, target: &unirun::SshTarget, opts: &CliOpts) -> E
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned()),
         timeout_ms: target.timeout_ms,
+        drain_ms: 0,
     };
     match unirun::transport::ssh_run_detached(target, script) {
         Ok(run) => {

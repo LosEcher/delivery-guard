@@ -9,6 +9,17 @@
 //!   decoded output into `stdout.log`/`stderr.log` and writes a terminal
 //!   `state.json` when done (completed / aborted / timed_out).
 //!
+//!   Exit and drain are two independent durable facts. The exec layer calls
+//!   the runner's exit hook the moment it observes the child exit (or the
+//!   tree-kill finishing), and the hook writes `exit.json` atomically right
+//!   there — before any post-exit drain. After the bounded drain finishes the
+//!   runner writes `.drained` and only then publishes the terminal
+//!   `state.json`. A session whose `exit.json` exists but whose `.drained`
+//!   does not is never reported as completed: while the runner is alive it is
+//!   `draining`; once the runner is gone the status is synthesized from the
+//!   exit fact with `drain_pending: true` and a hint that output may be
+//!   incomplete. Legacy sessions with only `state.json` keep working.
+//!
 //!   `bg kill` sends SIGTERM to the runner (POSIX), which treats it as an
 //!   abort (exec's tree-kill runs); Windows force-kills via `taskkill /T /F`.
 //!   A stale "running" state whose runner pid is gone is reported as
@@ -31,13 +42,21 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const LOG_CAP: u64 = 1024 * 1024;
 /// How long `kill` waits for the runner to write a terminal state itself.
 const KILL_WAIT: Duration = Duration::from_millis(3000);
+/// Flush budgets for the log thread once the runner sets its stop flag.
+/// A normal completion has no live writers, so the exec readers are done and
+/// the queued chunks are finite; a drain-timeout run may still have a
+/// descendant writing continuously, so the flush must be hard-bounded or
+/// `.drained` would wait for an endless stream.
+const LOG_STOP_GRACE_BUDGET: Duration = Duration::from_millis(250);
+const LOG_STOP_HARD_BUDGET: Duration = Duration::from_millis(50);
+const LOG_STOP_MAX_CHUNKS: usize = 4096;
 
 /// Current session record. Written atomically (tmp + rename) by the runner.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionState {
     pub id: String,
     pub label: String,
-    /// running | completed | aborted | timed_out | failed | killed | interrupted
+    /// running | draining | completed | aborted | timed_out | failed | killed | interrupted
     pub status: String,
     /// Runner process id (the process supervising the command tree).
     pub pid: Option<u32>,
@@ -56,6 +75,194 @@ pub struct SessionState {
     /// status, and the local record only remembers where to look.
     #[serde(default)]
     pub remote: Option<RemoteSession>,
+    /// Whether the `.drained` fact (the bounded post-exit drain finished) has
+    /// been recorded. `None` on legacy records that predate the fact files.
+    #[serde(default)]
+    pub drained: Option<bool>,
+    /// `true` when the exit was observed but the drain has not finished yet.
+    #[serde(default)]
+    pub drain_pending: Option<bool>,
+    /// The drain deadline expired before EOF, so output may be incomplete.
+    /// Mirrors `ExecResult.drain_timeout`; `None` when no drain fact exists.
+    #[serde(default)]
+    pub drain_timeout: Option<bool>,
+}
+
+/// The `.drained` fact: written after the bounded post-exit drain finished.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DrainedFact {
+    /// The post-exit drain deadline expired before EOF.
+    pub drain_timeout: bool,
+    /// The exec layer hit `max_output_bytes` (tail-kept output).
+    pub truncated: bool,
+    /// Session logs are incomplete: the on-disk log cap was reached or the
+    /// post-drain flush budget dropped queued output.
+    pub truncated_log: bool,
+    /// A log file could not be opened or written.
+    #[serde(default)]
+    pub log_write_failed: bool,
+    /// Milliseconds since the Unix epoch.
+    pub drained_at: u64,
+}
+
+/// The runner's append-only log sink (stdout.log / stderr.log, capped).
+struct LogDrain {
+    stdout: Option<std::fs::File>,
+    stderr: Option<std::fs::File>,
+    stdout_bytes: u64,
+    stderr_bytes: u64,
+    truncated_log: bool,
+    log_write_failed: bool,
+}
+
+impl LogDrain {
+    fn new(dir: &Path) -> Self {
+        let stdout = open_append(dir.join("stdout.log"));
+        let stderr = open_append(dir.join("stderr.log"));
+        let log_write_failed = stdout.is_none() || stderr.is_none();
+        LogDrain {
+            stdout,
+            stderr,
+            stdout_bytes: 0,
+            stderr_bytes: 0,
+            truncated_log: false,
+            log_write_failed,
+        }
+    }
+
+    fn write_chunk(&mut self, chunk: crate::exec::StreamChunk) {
+        let (f, bytes) = match chunk.stream {
+            crate::exec::StreamKind::Stdout => (&mut self.stdout, &mut self.stdout_bytes),
+            crate::exec::StreamKind::Stderr => (&mut self.stderr, &mut self.stderr_bytes),
+        };
+        if *bytes < LOG_CAP {
+            let room = LOG_CAP - *bytes;
+            let text: String = chunk.text.chars().take(room as usize).collect();
+            if let Some(f) = f {
+                if f.write_all(text.as_bytes()).is_err() {
+                    self.log_write_failed = true;
+                }
+            }
+            *bytes += text.len() as u64;
+            if *bytes >= LOG_CAP {
+                self.truncated_log = true;
+            }
+        } else {
+            self.truncated_log = true;
+        }
+    }
+}
+
+/// What the log consumer observed when it stopped.
+struct LogDrainOutcome {
+    /// The 1 MiB per-log cap was reached.
+    truncated_log: bool,
+    /// A log file could not be opened or written.
+    log_write_failed: bool,
+    /// The stop budget ran out (or the thread stopped) while a queued chunk
+    /// was still there to be discarded. Kept separate from the cap flag so
+    /// the runner can surface budget loss as `truncated_log` too instead of
+    /// dropping output silently.
+    budget_truncated: bool,
+}
+
+impl LogDrainOutcome {
+    fn failed() -> Self {
+        LogDrainOutcome {
+            truncated_log: true,
+            log_write_failed: true,
+            budget_truncated: false,
+        }
+    }
+
+    fn effective_truncated_log(&self) -> bool {
+        self.truncated_log || self.budget_truncated
+    }
+
+    fn budget_hint(&self) -> Option<&'static str> {
+        if self.budget_truncated {
+            Some("session log capture hit its post-drain flush budget; logs may be incomplete")
+        } else {
+            None
+        }
+    }
+}
+
+/// Consume streamed chunks until the channel ends or the stop budget runs
+/// out. `stop` is checked at the top of every iteration (continuous output
+/// must not starve it); after it is set, only a fixed time/chunk budget is
+/// flushed, and any output still queued/live at exhaustion is reported via
+/// `budget_truncated`.
+fn drain_log_until_stopped(
+    rx: &std::sync::mpsc::Receiver<crate::exec::StreamChunk>,
+    sink: &mut LogDrain,
+    stop: &std::sync::atomic::AtomicBool,
+    hard_stop: &std::sync::atomic::AtomicBool,
+    grace_budget: Duration,
+    hard_budget: Duration,
+    max_chunks: usize,
+) -> LogDrainOutcome {
+    let mut stop_deadline: Option<Instant> = None;
+    let mut stop_chunks: usize = 0;
+    let mut budget_truncated = false;
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            let budget = if hard_stop.load(Ordering::SeqCst) {
+                hard_budget
+            } else {
+                grace_budget
+            };
+            let deadline = *stop_deadline.get_or_insert_with(|| Instant::now() + budget);
+            if stop_chunks >= max_chunks || Instant::now() >= deadline {
+                // Only call it truncation when a queued chunk is actually
+                // being abandoned. An empty queue (whether senders are gone
+                // or merely quiet) has lost nothing here; for a hard stop a
+                // still-running producer is already covered by
+                // `drain_timeout`.
+                budget_truncated = matches!(rx.try_recv(), Ok(_));
+                break;
+            }
+        }
+        match rx.recv_timeout(Duration::from_millis(10)) {
+            Ok(chunk) => {
+                sink.write_chunk(chunk);
+                if stop_deadline.is_some() {
+                    stop_chunks += 1;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if stop.load(Ordering::SeqCst) {
+                    // The drain window is over; no new work is required. If
+                    // a chunk raced into the queue, it is being abandoned.
+                    budget_truncated = matches!(rx.try_recv(), Ok(_));
+                    break;
+                }
+            }
+        }
+    }
+    LogDrainOutcome {
+        truncated_log: sink.truncated_log,
+        log_write_failed: sink.log_write_failed,
+        budget_truncated,
+    }
+}
+
+/// Build the `.drained` fact from the exec result and the log outcome.
+/// Budget-truncated logs count as `truncated_log` even when the exec drain
+/// completed normally (`drain_timeout = false`).
+fn drained_fact_from(
+    result: &ExecResult,
+    outcome: &LogDrainOutcome,
+    drained_at: u64,
+) -> DrainedFact {
+    DrainedFact {
+        drain_timeout: result.drain_timeout,
+        truncated: result.truncated,
+        truncated_log: outcome.effective_truncated_log(),
+        log_write_failed: outcome.log_write_failed,
+        drained_at,
+    }
 }
 
 /// The handles a detached remote run needs to be polled later.
@@ -160,6 +367,10 @@ pub struct SessionSpec {
     pub shell: Option<String>,
     pub workdir: Option<String>,
     pub timeout_ms: u64,
+    /// Bounded post-exit drain budget in ms; `0` = the exec default. Persisted
+    /// so a background session keeps the caller's `drain_ms`.
+    #[serde(default)]
+    pub drain_ms: u64,
 }
 
 /// The runner's process identity at spawn (sidecar `identity.json`), used by
@@ -174,7 +385,7 @@ pub struct SessionIdentity {
 
 impl SessionState {
     pub fn is_terminal(&self) -> bool {
-        self.status != "running"
+        self.status != "running" && self.status != "draining"
     }
 }
 
@@ -197,6 +408,7 @@ pub fn start(spec: &ExecSpec, label: &str) -> Result<SessionState, String> {
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned()),
         timeout_ms: spec.effective_timeout_ms(),
+        drain_ms: spec.drain_ms,
     };
     let spec_path = dir.join("spec.json");
     write_json(&spec_path, &spec_rec)?;
@@ -218,6 +430,9 @@ pub fn start(spec: &ExecSpec, label: &str) -> Result<SessionState, String> {
             encoding: String::new(),
             shell_used: String::new(),
             remote: None,
+            drained: None,
+            drain_pending: None,
+            drain_timeout: None,
         },
     )?;
 
@@ -274,6 +489,9 @@ pub fn start(spec: &ExecSpec, label: &str) -> Result<SessionState, String> {
         encoding: String::new(),
         shell_used: String::new(),
         remote: None,
+        drained: None,
+        drain_pending: None,
+        drain_timeout: None,
     });
     st.pid = Some(child.id());
     write_json(&dir.join("state.json"), &st).map_err(|e| format!("cannot write state: {}", e))?;
@@ -321,41 +539,65 @@ pub fn run_runner(session_dir: &Path) -> i32 {
         shell: spec_rec.shell.as_deref().and_then(Shell::from_name),
         workdir: spec_rec.workdir.as_ref().map(PathBuf::from),
         timeout_ms: spec_rec.timeout_ms,
+        drain_ms: spec_rec.drain_ms,
         ..Default::default()
     };
 
+    // The log thread stops once the exec call has returned. It flushes already
+    // queued chunks under a fixed time/chunk budget: a grandchild holding the
+    // pipe can keep the exec readers alive after the drain deadline — and may
+    // keep writing continuously — so waiting for EOF or an empty queue would
+    // turn the bounded drain into an unbounded wait before `.drained`.
+    let log_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let log_hard_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (tx, rx) = std::sync::mpsc::channel::<crate::exec::StreamChunk>();
     let log_dir = session_dir.to_path_buf();
+    let log_stop_thread = log_stop.clone();
+    let log_hard_stop_thread = log_hard_stop.clone();
     let drain = std::thread::spawn(move || {
-        let mut so = open_append(log_dir.join("stdout.log"));
-        let mut se = open_append(log_dir.join("stderr.log"));
-        let mut so_bytes: u64 = 0;
-        let mut se_bytes: u64 = 0;
-        let mut truncated_log = false;
-        for chunk in rx {
-            let (f, bytes) = match chunk.stream {
-                crate::exec::StreamKind::Stdout => (&mut so, &mut so_bytes),
-                crate::exec::StreamKind::Stderr => (&mut se, &mut se_bytes),
-            };
-            if *bytes < LOG_CAP {
-                let room = LOG_CAP - *bytes;
-                let text: String = chunk.text.chars().take(room as usize).collect();
-                if let Some(f) = f {
-                    let _ = f.write_all(text.as_bytes());
-                }
-                *bytes += text.len() as u64;
-                if *bytes >= LOG_CAP {
-                    truncated_log = true;
-                }
-            } else {
-                truncated_log = true;
-            }
-        }
-        truncated_log
+        let mut sink = LogDrain::new(&log_dir);
+        drain_log_until_stopped(
+            &rx,
+            &mut sink,
+            &log_stop_thread,
+            &log_hard_stop_thread,
+            LOG_STOP_GRACE_BUDGET,
+            LOG_STOP_HARD_BUDGET,
+            LOG_STOP_MAX_CHUNKS,
+        )
     });
 
-    let result = crate::exec::run_streaming(&spec, tx);
-    let truncated_log = drain.join().unwrap_or(true);
+    // Persist the exit fact at the moment exec observes it — before the
+    // post-exit drain starts, so a crash mid-drain cannot lose it.
+    let exit_recorded = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let exit_dir = session_dir.to_path_buf();
+    let exit_recorded_hook = exit_recorded.clone();
+    let result = crate::exec::run_streaming_with_exit_hook(&spec, tx, move |fact| {
+        if write_json(&exit_dir.join("exit.json"), &fact).is_ok() {
+            exit_recorded_hook.store(true, Ordering::SeqCst);
+        }
+    });
+    if result.drain_timeout {
+        log_hard_stop.store(true, Ordering::SeqCst);
+    }
+    log_stop.store(true, Ordering::SeqCst);
+    let outcome = drain.join().unwrap_or_else(|_| LogDrainOutcome::failed());
+    let truncated_log = outcome.effective_truncated_log();
+    let log_write_failed = outcome.log_write_failed;
+    let drained = drained_fact_from(&result, &outcome, now_millis());
+    let drained_ok = write_json_atomic(&session_dir.join(".drained"), &drained).is_ok();
+
+    // Terminal state needs both durable facts. The one exception is a spawn
+    // failure: no process ever ran, so there is no exit fact to record and
+    // the failure classification is the whole story.
+    let exit_recorded = exit_recorded.load(Ordering::SeqCst);
+    let spawn_failed = !result.dispatched && !exit_recorded;
+    if (!exit_recorded && !spawn_failed) || !drained_ok {
+        // Facts are incomplete; leave state.json "running" so status
+        // synthesis reports `draining` / `interrupted` instead of inventing
+        // a terminal verdict.
+        return 0;
+    }
 
     let mut st = SessionState {
         id,
@@ -373,7 +615,20 @@ pub fn run_runner(session_dir: &Path) -> i32 {
         encoding: result.encoding.clone(),
         shell_used: result.shell_used.clone(),
         remote: None,
+        drained: Some(true),
+        drain_pending: Some(false),
+        drain_timeout: Some(result.drain_timeout),
     };
+    if log_write_failed {
+        let note = "log file write failed; session logs may be incomplete";
+        st.hint = Some(match st.hint.take() {
+            Some(existing) => format!("{}; {}", existing, note),
+            None => note.to_string(),
+        });
+    }
+    if let Some(note) = outcome.budget_hint() {
+        append_hint(&mut st, note);
+    }
     if let Some(prev) = std::fs::read_to_string(session_dir.join("state.json"))
         .ok()
         .and_then(|t| serde_json::from_str::<SessionState>(&t).ok())
@@ -466,6 +721,9 @@ pub fn attach_remote(
             max_output_bytes: ssh.max_output_bytes,
             output_encoding: ssh.output_encoding.clone(),
         }),
+        drained: None,
+        drain_pending: None,
+        drain_timeout: None,
     };
     write_json(&dir.join("state.json"), &st)?;
     Ok(st)
@@ -524,29 +782,161 @@ fn status_with_settle(id: &str, settle: bool) -> Result<SessionState, String> {
     }
     if st.status == "running" {
         if let Some(pid) = st.pid {
-            if !pid_alive(pid) {
-                let deadline = Instant::now() + RUNNER_SETTLE_GRACE;
-                loop {
-                    let fresh = load_state(id)?;
-                    if fresh.is_terminal() {
-                        // The runner won the race: its verdict is authoritative.
-                        return Ok(fresh);
+            if pid_alive(pid) {
+                // The runner is alive. If the exit fact is already on disk
+                // but the drain fact is not, the child has exited and the
+                // bounded drain is still running: report `draining` (never
+                // completed) with the exit code readable.
+                if let Some(exit) = load_exit_fact(id)? {
+                    if load_drained_fact(id)?.is_none() {
+                        return Ok(draining_state(st, &exit));
                     }
-                    st = fresh;
-                    if !settle || Instant::now() >= deadline {
-                        break;
-                    }
-                    std::thread::sleep(RUNNER_SETTLE_POLL);
                 }
-                st.status = "interrupted".into();
-                let finished_at = now_millis();
-                st.finished_at = Some(finished_at);
-                st.duration_ms = finished_at.saturating_sub(st.started_at);
-                let _ = write_json(&session_dir(id).join("state.json"), &st);
+                return Ok(st);
             }
+            let deadline = Instant::now() + RUNNER_SETTLE_GRACE;
+            loop {
+                let fresh = load_state(id)?;
+                if fresh.is_terminal() {
+                    // The runner won the race: its verdict is authoritative.
+                    return Ok(fresh);
+                }
+                if !settle || Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(RUNNER_SETTLE_POLL);
+            }
+            // The runner is gone and never published a terminal state.
+            // Reconcile the durable facts, keeping any recorded exit code.
+            let fresh = load_state(id)?;
+            if fresh.is_terminal() {
+                return Ok(fresh);
+            }
+            let exit = load_exit_fact(id)?;
+            let drained = load_drained_fact(id)?;
+            let final_st = synthesize_from_facts(fresh, exit.as_ref(), drained.as_ref());
+            let _ = write_json(&session_dir(id).join("state.json"), &final_st);
+            return Ok(final_st);
         }
     }
     Ok(st)
+}
+
+/// Status derived from an exit fact alone: timeout/abort first, then the
+/// exit code. Used when the runner is gone before publishing `state.json`.
+fn status_from_exit_fact(e: &crate::exec::ExitFact) -> String {
+    if e.timed_out {
+        "timed_out".into()
+    } else if e.aborted {
+        "aborted".into()
+    } else if e.exit_code == Some(0) {
+        "completed".into()
+    } else {
+        "failed".into()
+    }
+}
+
+fn append_hint(st: &mut SessionState, note: &str) {
+    st.hint = Some(match st.hint.take() {
+        Some(existing) if !existing.is_empty() => format!("{}; {}", existing, note),
+        _ => note.to_string(),
+    });
+}
+
+/// The exit was observed but the drain has not finished yet.
+fn draining_state(mut st: SessionState, exit: &crate::exec::ExitFact) -> SessionState {
+    st.status = "draining".into();
+    st.exit_code = exit.exit_code;
+    st.drained = Some(false);
+    st.drain_pending = Some(true);
+    append_hint(&mut st, "process exited; draining remaining output");
+    st
+}
+
+/// Rebuild a terminal state from the two durable facts when the runner is
+/// gone without having written one. Every combination is honest about what is
+/// missing: no exit fact never claims completed, and the exit code survives
+/// a missing drain fact while `drain_pending`/`drained` say so.
+fn synthesize_from_facts(
+    mut st: SessionState,
+    exit: Option<&crate::exec::ExitFact>,
+    drained: Option<&DrainedFact>,
+) -> SessionState {
+    match (exit, drained) {
+        (Some(e), Some(d)) => {
+            st.status = status_from_exit_fact(e);
+            st.exit_code = e.exit_code;
+            st.drained = Some(true);
+            st.drain_pending = Some(false);
+            st.drain_timeout = Some(d.drain_timeout);
+            st.truncated = d.truncated;
+            st.truncated_log = d.truncated_log;
+            st.finished_at = Some(e.ended_at);
+            st.duration_ms = e.ended_at.saturating_sub(st.started_at);
+            if d.log_write_failed {
+                append_hint(
+                    &mut st,
+                    "log file write failed; session logs may be incomplete",
+                );
+            }
+            if d.drain_timeout {
+                append_hint(
+                    &mut st,
+                    "the post-exit drain timed out; output may be incomplete",
+                );
+            }
+            st
+        }
+        (Some(e), None) => {
+            // Exit observed, drain never finished, runner gone: never call this
+            // "completed". A consumer that only checks `status == completed`
+            // would otherwise silently accept a session whose output was cut
+            // off. Non-zero outcomes stay failed/timed_out/aborted; a zero
+            // exit becomes `interrupted` (exit code preserved below) with the
+            // unfinished drain flagged in hint/drain_pending.
+            let derived = status_from_exit_fact(e);
+            st.status = if derived == "completed" {
+                "interrupted".into()
+            } else {
+                derived
+            };
+            st.exit_code = e.exit_code;
+            st.drained = Some(false);
+            st.drain_pending = Some(true);
+            st.drain_timeout = None;
+            st.finished_at = Some(e.ended_at);
+            st.duration_ms = e.ended_at.saturating_sub(st.started_at);
+            append_hint(
+                &mut st,
+                "output may be incomplete: the runner stopped before the drain finished (the exit fact was preserved; session was not finalized)",
+            );
+            st
+        }
+        (None, Some(d)) => {
+            st.status = "interrupted".into();
+            st.exit_code = None;
+            st.drained = Some(true);
+            st.drain_pending = Some(false);
+            st.drain_timeout = Some(d.drain_timeout);
+            st.truncated = d.truncated;
+            st.truncated_log = d.truncated_log;
+            let finished_at = now_millis();
+            st.finished_at = Some(finished_at);
+            st.duration_ms = finished_at.saturating_sub(st.started_at);
+            append_hint(
+                &mut st,
+                "the drain finished but the exit status was never recorded",
+            );
+            st
+        }
+        (None, None) => {
+            st.status = "interrupted".into();
+            let finished_at = now_millis();
+            st.finished_at = Some(finished_at);
+            st.duration_ms = finished_at.saturating_sub(st.started_at);
+            st
+        }
+    }
 }
 
 /// stdout/stderr log tails for a session. Returns `(stdout, stderr, truncated_log)`.
@@ -718,7 +1108,7 @@ fn read_since(path: &Path, cursor: u64) -> (String, u64, bool) {
 /// a `PID_REUSED` classification. Sessions started before identity tracking
 /// (no `identity.json`) keep the legacy unverified behavior.
 pub fn kill(id: &str) -> Result<SessionState, String> {
-    let mut st = status(id)?;
+    let st = status(id)?;
     if st.is_terminal() {
         return Ok(st);
     }
@@ -739,13 +1129,10 @@ pub fn kill(id: &str) -> Result<SessionState, String> {
         match &verdict {
             IdentityVerdict::Matches => {}
             IdentityVerdict::NotRunning => {
-                // Runner already gone (exited or zombie): mark interrupted.
-                st.status = "interrupted".into();
-                let finished_at = now_millis();
-                st.finished_at = Some(finished_at);
-                st.duration_ms = finished_at.saturating_sub(st.started_at);
-                write_json(&session_dir(id).join("state.json"), &st)?;
-                return Ok(st);
+                // Runner already gone (exited or zombie): reconcile from the
+                // durable facts instead of blindly overwriting with
+                // `interrupted` — a recorded exit code must survive.
+                return status(id);
             }
             IdentityVerdict::StartEpochMismatch { .. } | IdentityVerdict::TokenMismatch => {
                 return Err(format!(
@@ -792,6 +1179,14 @@ pub fn kill(id: &str) -> Result<SessionState, String> {
         std::thread::sleep(Duration::from_millis(50));
     }
     // The runner did not write a terminal state in time: mark it ourselves.
+    // First reconcile the durable facts once more: if the exit was already
+    // observed, keep it (with drain_pending when `.drained` is missing)
+    // rather than replacing it with `killed`.
+    if let Ok(reconciled) = status_with_settle(id, false) {
+        if reconciled.is_terminal() {
+            return Ok(reconciled);
+        }
+    }
     let mut final_st = load_state(id)?;
     final_st.status = "killed".into();
     final_st.finished_at = Some(now_millis());
@@ -849,6 +1244,31 @@ fn load_state(id: &str) -> Result<SessionState, String> {
     serde_json::from_str(&text).map_err(|e| format!("session `{}` state corrupt: {}", id, e))
 }
 
+/// The exit fact written by the runner at the moment exec observed the exit.
+fn load_exit_fact(id: &str) -> Result<Option<crate::exec::ExitFact>, String> {
+    load_fact(&session_dir(id).join("exit.json"), id, "exit")
+}
+
+/// The drain fact written after the bounded post-exit drain finished.
+fn load_drained_fact(id: &str) -> Result<Option<DrainedFact>, String> {
+    load_fact(&session_dir(id).join(".drained"), id, "drained")
+}
+
+fn load_fact<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    id: &str,
+    what: &str,
+) -> Result<Option<T>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("session `{}` {} fact unreadable: {}", id, what, e)),
+    };
+    serde_json::from_str(&text)
+        .map(Some)
+        .map_err(|e| format!("session `{}` {} fact corrupt: {}", id, what, e))
+}
+
 /// The runner identity sidecar, if present (sessions started before identity
 /// tracking have none and keep the legacy kill behavior).
 fn load_identity(id: &str) -> Result<Option<SessionIdentity>, String> {
@@ -863,7 +1283,17 @@ fn load_identity(id: &str) -> Result<Option<SessionIdentity>, String> {
 }
 
 fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
-    let tmp = path.with_extension("json.tmp");
+    write_json_atomic(path, value)
+}
+
+/// Atomic tmp + rename for any fact file name (including dotfiles such as
+/// `.drained`, where `with_extension` would mangle the name).
+fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("invalid fact path: {}", path.display()))?;
+    let tmp = path.with_file_name(format!("{}.tmp", name));
     let text = serde_json::to_string(value).map_err(|e| e.to_string())?;
     std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
@@ -1003,6 +1433,9 @@ mod tests {
             encoding: String::new(),
             shell_used: String::new(),
             remote: None,
+            drained: None,
+            drain_pending: None,
+            drain_timeout: None,
         };
         write_json(&dir.join("state.json"), &state).unwrap();
         write_json(
@@ -1055,6 +1488,9 @@ mod tests {
             encoding: String::new(),
             shell_used: String::new(),
             remote: None,
+            drained: None,
+            drain_pending: None,
+            drain_timeout: None,
         };
         write_json(&dir.join("state.json"), &state).unwrap();
         // No start epoch and no observable token: nothing ties the pid to this
@@ -1104,6 +1540,9 @@ mod tests {
             encoding: String::new(),
             shell_used: String::new(),
             remote: None,
+            drained: None,
+            drain_pending: None,
+            drain_timeout: None,
         };
         write_json(&dir.join("state.json"), &state).unwrap();
         let st = kill(&id).unwrap();
@@ -1147,6 +1586,9 @@ mod tests {
             encoding: String::new(),
             shell_used: String::new(),
             remote: None,
+            drained: None,
+            drain_pending: None,
+            drain_timeout: None,
         };
         write_json(&dir.join("state.json"), &running).unwrap();
 
@@ -1248,6 +1690,7 @@ mod tests {
             shell: Some("bash".into()),
             workdir: None,
             timeout_ms: 5_000,
+            drain_ms: 0,
         };
         let st = attach_remote(&run, "nightly", &spec, &ssh).unwrap();
         assert_eq!(st.status, "running");
@@ -1269,6 +1712,351 @@ mod tests {
         let spec_text = std::fs::read_to_string(session_dir(&st.id).join("spec.json")).unwrap();
         assert!(spec_text.contains("long-job"));
 
+        std::env::remove_var("UNIRUN_HOME");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    fn fake_state(id: &str, status: &str, pid: Option<u32>) -> SessionState {
+        SessionState {
+            id: id.to_string(),
+            label: "fake".into(),
+            status: status.to_string(),
+            pid,
+            started_at: now_millis().saturating_sub(100),
+            finished_at: None,
+            exit_code: None,
+            error_class: None,
+            hint: None,
+            truncated: false,
+            truncated_log: false,
+            duration_ms: 0,
+            encoding: String::new(),
+            shell_used: String::new(),
+            remote: None,
+            drained: None,
+            drain_pending: None,
+            drain_timeout: None,
+        }
+    }
+
+    fn fake_exit(exit_code: Option<i32>) -> crate::exec::ExitFact {
+        crate::exec::ExitFact {
+            exit_code,
+            signal: None,
+            ended_at: now_millis(),
+            timed_out: false,
+            aborted: false,
+            exit_code_confidence: crate::spec::ExitCodeConfidence::Observed,
+        }
+    }
+
+    fn fake_drained(drain_timeout: bool, truncated: bool, truncated_log: bool) -> DrainedFact {
+        DrainedFact {
+            drain_timeout,
+            truncated,
+            truncated_log,
+            log_write_failed: false,
+            drained_at: now_millis(),
+        }
+    }
+
+    /// Exec's drain can complete normally while the log consumer is still
+    /// behind: budget exhaustion must surface as truncated_log (not silent
+    /// loss), including in `.drained`, with drain_timeout still false.
+    #[test]
+    fn log_budget_truncation_is_reported_when_exec_drain_completed() {
+        let home = temp_home("log-budget");
+        let mut sink = LogDrain::new(&home);
+        let (tx, rx) = std::sync::mpsc::channel();
+        for _ in 0..5 {
+            tx.send(crate::exec::StreamChunk {
+                stream: crate::exec::StreamKind::Stdout,
+                text: "xxxxxxxxxxxxxxxx\n".into(),
+            })
+            .unwrap();
+        }
+        let stop = std::sync::atomic::AtomicBool::new(true);
+        let hard_stop = std::sync::atomic::AtomicBool::new(false);
+        let outcome = drain_log_until_stopped(
+            &rx,
+            &mut sink,
+            &stop,
+            &hard_stop,
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            1,
+        );
+        assert!(
+            outcome.budget_truncated,
+            "queued output exceeded the budget"
+        );
+        assert!(
+            !outcome.truncated_log,
+            "the 1 MiB cap was never reached; only the stop budget was"
+        );
+        assert!(!outcome.log_write_failed);
+        assert!(outcome.effective_truncated_log());
+        assert!(outcome.budget_hint().is_some());
+
+        // The runner's merge path: exec finished its drain normally
+        // (drain_timeout=false), yet lost queued output is visible.
+        let result = ExecResult::success(String::new(), String::new(), "bash");
+        assert!(!result.drain_timeout);
+        let fact = drained_fact_from(&result, &outcome, now_millis());
+        assert!(!fact.drain_timeout, "exec drain completed normally");
+        assert!(
+            fact.truncated_log,
+            "budget loss must be visible: {:?}",
+            fact
+        );
+        drop(tx);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Normal small output must not be misreported as budget-truncated.
+    #[test]
+    fn log_small_output_is_not_marked_budget_truncated() {
+        let home = temp_home("log-small");
+        let mut sink = LogDrain::new(&home);
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(crate::exec::StreamChunk {
+            stream: crate::exec::StreamKind::Stdout,
+            text: "ok\n".into(),
+        })
+        .unwrap();
+        drop(tx);
+        let stop = std::sync::atomic::AtomicBool::new(true);
+        let hard_stop = std::sync::atomic::AtomicBool::new(false);
+        let outcome = drain_log_until_stopped(
+            &rx,
+            &mut sink,
+            &stop,
+            &hard_stop,
+            LOG_STOP_GRACE_BUDGET,
+            LOG_STOP_HARD_BUDGET,
+            LOG_STOP_MAX_CHUNKS,
+        );
+        assert!(!outcome.budget_truncated);
+        assert!(!outcome.truncated_log);
+        assert!(!outcome.log_write_failed);
+        assert!(!outcome.effective_truncated_log());
+        assert!(outcome.budget_hint().is_none());
+        let result = ExecResult::success(String::new(), String::new(), "bash");
+        let fact = drained_fact_from(&result, &outcome, now_millis());
+        assert!(!fact.drain_timeout);
+        assert!(!fact.truncated_log);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Only the exit fact on disk, runner still alive mid-drain: the status
+    /// must be `draining` (non-terminal), with the exit code readable, and no
+    /// `.drained` fact invented by the reader.
+    #[test]
+    fn exit_fact_without_drain_is_draining_while_runner_lives() {
+        let _guard = crate::ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let home = temp_home("draining-alive");
+        std::env::set_var("UNIRUN_HOME", &home);
+        let id = "drainingalive";
+        let dir = session_dir(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_json(
+            &dir.join("state.json"),
+            &fake_state(id, "running", Some(std::process::id())),
+        )
+        .unwrap();
+        write_json(&dir.join("exit.json"), &fake_exit(Some(7))).unwrap();
+
+        let got = status(id).unwrap();
+        assert_eq!(got.status, "draining", "{:?}", got);
+        assert!(
+            !got.is_terminal(),
+            "draining must not read as terminal: {:?}",
+            got
+        );
+        assert_eq!(got.exit_code, Some(7));
+        assert_eq!(got.drained, Some(false));
+        assert_eq!(got.drain_pending, Some(true));
+        assert!(
+            !dir.join(".drained").exists(),
+            "the reader must not write it"
+        );
+        std::env::remove_var("UNIRUN_HOME");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Exit fact present, no `.drained`, runner gone: synthesize a terminal
+    /// verdict from the exit fact, keep the exit code, and say the drain did
+    /// not finish.
+    #[test]
+    fn exit_fact_without_drain_survives_a_dead_runner() {
+        let _guard = crate::ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let home = temp_home("draining-dead");
+        std::env::set_var("UNIRUN_HOME", &home);
+        let id = "drainingdead";
+        let dir = session_dir(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_json(
+            &dir.join("state.json"),
+            &fake_state(id, "running", Some(999_999_999)),
+        )
+        .unwrap();
+        write_json(&dir.join("exit.json"), &fake_exit(Some(7))).unwrap();
+
+        let got = status_with_settle(id, false).unwrap();
+        assert_ne!(got.status, "completed", "{:?}", got);
+        assert_eq!(got.status, "failed", "{:?}", got);
+        assert_eq!(got.exit_code, Some(7), "the exit code must not be lost");
+        assert_eq!(got.drained, Some(false));
+        assert_eq!(got.drain_pending, Some(true));
+        let hint = got.hint.clone().unwrap_or_default();
+        assert!(
+            hint.contains("incomplete") && hint.contains("drain"),
+            "hint must flag the unfinished drain: {hint:?}"
+        );
+        let on_disk = load_state(id).unwrap();
+        assert_eq!(on_disk.exit_code, Some(7));
+        assert_eq!(on_disk.drain_pending, Some(true));
+        std::env::remove_var("UNIRUN_HOME");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A zero exit with no `.drained` and a dead runner must NOT be reported as
+    /// completed: the output may be incomplete, and consumers that check only
+    /// `status == "completed"` would miss `drain_pending`.
+    #[test]
+    fn zero_exit_without_drain_is_not_completed() {
+        let _guard = crate::ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let home = temp_home("draining-dead-zero");
+        std::env::set_var("UNIRUN_HOME", &home);
+        let id = "drainingdeadzero";
+        let dir = session_dir(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_json(
+            &dir.join("state.json"),
+            &fake_state(id, "running", Some(999_999_999)),
+        )
+        .unwrap();
+        write_json(&dir.join("exit.json"), &fake_exit(Some(0))).unwrap();
+
+        let got = status_with_settle(id, false).unwrap();
+        assert_ne!(got.status, "completed", "{:?}", got);
+        assert_eq!(got.status, "interrupted", "{:?}", got);
+        assert_eq!(got.exit_code, Some(0), "the exit code must not be lost");
+        assert_eq!(got.drained, Some(false));
+        assert_eq!(got.drain_pending, Some(true));
+        let hint = got.hint.clone().unwrap_or_default();
+        assert!(
+            hint.contains("incomplete") && hint.contains("drain"),
+            "hint must flag the unfinished drain: {hint:?}"
+        );
+        std::env::remove_var("UNIRUN_HOME");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Both facts present (runner died before publishing state.json):
+    /// completed with exit code and the drain flags carried through.
+    #[test]
+    fn exit_and_drain_facts_complete_the_session() {
+        let _guard = crate::ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let home = temp_home("both-facts");
+        std::env::set_var("UNIRUN_HOME", &home);
+        let id = "bothfacts";
+        let dir = session_dir(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_json(
+            &dir.join("state.json"),
+            &fake_state(id, "running", Some(999_999_999)),
+        )
+        .unwrap();
+        write_json(&dir.join("exit.json"), &fake_exit(Some(0))).unwrap();
+        write_json(&dir.join(".drained"), &fake_drained(true, true, true)).unwrap();
+
+        let got = status_with_settle(id, false).unwrap();
+        assert_eq!(got.status, "completed", "{:?}", got);
+        assert_eq!(got.exit_code, Some(0));
+        assert_eq!(got.drained, Some(true));
+        assert_eq!(got.drain_pending, Some(false));
+        assert_eq!(got.drain_timeout, Some(true));
+        assert!(got.truncated);
+        assert!(got.truncated_log);
+        let on_disk = load_state(id).unwrap();
+        assert_eq!(on_disk.status, "completed");
+        assert_eq!(on_disk.drain_timeout, Some(true));
+        std::env::remove_var("UNIRUN_HOME");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// `.drained` without `exit.json` is abnormal and must never claim
+    /// completed: it reads as interrupted with no exit code.
+    #[test]
+    fn drain_fact_without_exit_is_not_completed() {
+        let _guard = crate::ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let home = temp_home("drain-only");
+        std::env::set_var("UNIRUN_HOME", &home);
+        let id = "drainsonly";
+        let dir = session_dir(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_json(
+            &dir.join("state.json"),
+            &fake_state(id, "running", Some(999_999_999)),
+        )
+        .unwrap();
+        write_json(&dir.join(".drained"), &fake_drained(false, false, false)).unwrap();
+
+        let got = status_with_settle(id, false).unwrap();
+        assert_ne!(got.status, "completed", "{:?}", got);
+        assert_eq!(got.status, "interrupted", "{:?}", got);
+        assert_eq!(got.exit_code, None);
+        assert_eq!(got.drained, Some(true));
+        assert!(got
+            .hint
+            .unwrap_or_default()
+            .contains("exit status was never recorded"));
+        std::env::remove_var("UNIRUN_HOME");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Legacy state.json without the new fields still deserializes and keeps
+    /// its old meaning (terminal stays terminal, dead running → interrupted).
+    #[test]
+    fn legacy_state_without_new_fields_still_reads() {
+        let _guard = crate::ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let home = temp_home("legacy");
+        std::env::set_var("UNIRUN_HOME", &home);
+        let dir = session_dir("legacy");
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = r#"{"id":"legacy","label":"old","status":"completed","pid":12345,"started_at":1000,"finished_at":2000,"exit_code":0,"error_class":null,"hint":null,"truncated":false,"truncated_log":false,"duration_ms":1000,"encoding":"utf-8","shell_used":"bash"}"#;
+        std::fs::write(dir.join("state.json"), legacy).unwrap();
+        let got = status("legacy").unwrap();
+        assert_eq!(got.status, "completed");
+        assert_eq!(got.exit_code, Some(0));
+        assert_eq!(got.drained, None);
+        assert_eq!(got.drain_pending, None);
+        assert_eq!(got.drain_timeout, None);
+
+        let dir_run = session_dir("legacyrun");
+        std::fs::create_dir_all(&dir_run).unwrap();
+        let legacy_run = legacy
+            .replace("\"completed\"", "\"running\"")
+            .replace("\"pid\":12345", "\"pid\":999999999")
+            .replace("\"exit_code\":0", "\"exit_code\":null");
+        std::fs::write(dir_run.join("state.json"), legacy_run).unwrap();
+        let got_run = status_with_settle("legacyrun", false).unwrap();
+        assert_eq!(got_run.status, "interrupted", "{:?}", got_run);
+        assert_eq!(got_run.exit_code, None);
+        assert_eq!(got_run.drained, None);
         std::env::remove_var("UNIRUN_HOME");
         let _ = std::fs::remove_dir_all(&home);
     }

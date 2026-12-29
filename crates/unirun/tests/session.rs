@@ -248,3 +248,295 @@ fn library_output_since_respects_char_boundaries() {
         assert!(!page.stdout.contains('\u{FFFD}'));
     });
 }
+
+/// A background session's exit fact is on disk while the bounded drain is
+/// still running: the status is `draining` (never completed) with the exit
+/// code readable. After the grandchild releases the pipe both facts exist and
+/// the session becomes completed.
+#[cfg(unix)]
+#[test]
+fn background_exit_fact_is_durable_before_the_drain_finishes() {
+    with_home("facts-live", |home| {
+        let marker = home.join("release-pipe");
+        let command = format!(
+            "(while [ ! -f '{}' ]; do sleep 0.02; done) & echo child-done",
+            marker.display()
+        );
+        let spec = unirun::spec::ExecSpec {
+            command,
+            drain_ms: 10_000,
+            ..Default::default()
+        };
+        let st = unirun::session::start(&spec, "facts-live").expect("start");
+        let id = st.id.clone();
+        let dir = unirun::session::sessions_dir().join(&id);
+        let exit_path = dir.join("exit.json");
+        let mut appeared = false;
+        for _ in 0..250 {
+            if exit_path.exists() {
+                appeared = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            appeared,
+            "exit.json must be written at exit, before the drain ends"
+        );
+        let mid = unirun::session::status(&id).expect("status mid-drain");
+        assert_eq!(mid.status, "draining", "state mid-drain: {:?}", mid);
+        assert!(!mid.is_terminal(), "draining must not be terminal");
+        assert_eq!(mid.exit_code, Some(0), "exit code readable mid-drain");
+        assert_eq!(mid.drain_pending, Some(true));
+        assert_eq!(mid.drained, Some(false));
+        assert!(
+            !dir.join(".drained").exists(),
+            ".drained must not exist mid-drain"
+        );
+        std::fs::write(&marker, b"go").unwrap();
+        let done = unirun::session::wait(&id, 10_000).expect("wait");
+        assert_eq!(done.status, "completed", "state: {:?}", done);
+        assert_eq!(done.exit_code, Some(0));
+        assert_eq!(done.drained, Some(true));
+        assert_eq!(done.drain_pending, Some(false));
+        assert_eq!(
+            done.drain_timeout,
+            Some(false),
+            "pipe released before the deadline: {:?}",
+            done
+        );
+        let exit: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&exit_path).unwrap()).unwrap();
+        let drained: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(".drained")).unwrap()).unwrap();
+        assert_eq!(exit["exit_code"], 0);
+        assert!(exit["ended_at"].as_u64().unwrap() > 0);
+        assert_eq!(exit["timed_out"], false);
+        assert_eq!(exit["aborted"], false);
+        assert_eq!(drained["drain_timeout"], false);
+        assert_eq!(drained["truncated"], false);
+        assert_eq!(drained["truncated_log"], false);
+        assert_eq!(drained["log_write_failed"], false);
+        assert!(
+            drained["drained_at"].as_u64().unwrap() >= exit["ended_at"].as_u64().unwrap(),
+            "drained_at must not precede ended_at: {drained} vs {exit}"
+        );
+    });
+}
+
+/// The bounded drain still bounds the session even when a grandchild keeps
+/// holding the pipe: a small `drain_ms` finishes the session, sets
+/// `drain_timeout`/`truncated_log`, and writes both fact files.
+#[cfg(unix)]
+#[test]
+fn background_drain_timeout_is_still_bounded() {
+    with_home("facts-timeout", |_| {
+        let spec = unirun::spec::ExecSpec {
+            command: "sleep 2 & echo started".into(),
+            drain_ms: 300,
+            ..Default::default()
+        };
+        let st = unirun::session::start(&spec, "facts-timeout").expect("start");
+        let id = st.id.clone();
+        let dir = unirun::session::sessions_dir().join(&id);
+        let started = std::time::Instant::now();
+        let done = unirun::session::wait(&id, 10_000).expect("wait");
+        let elapsed = started.elapsed();
+        assert_eq!(done.status, "completed", "state: {:?}", done);
+        assert_eq!(done.exit_code, Some(0));
+        assert_eq!(done.drain_timeout, Some(true), "state: {:?}", done);
+        assert_eq!(done.drained, Some(true));
+        assert_eq!(done.drain_pending, Some(false));
+        assert_eq!(done.truncated_log, false);
+        assert!(
+            elapsed < Duration::from_millis(1_500),
+            "the session must not wait for the grandchild: {elapsed:?}"
+        );
+        let exit: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("exit.json")).expect("exit.json"),
+        )
+        .unwrap();
+        let drained: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(".drained")).expect(".drained"))
+                .unwrap();
+        assert_eq!(exit["exit_code"], 0);
+        assert_eq!(exit["timed_out"], false);
+        assert_eq!(drained["drain_timeout"], true);
+        assert_eq!(drained["truncated"], false);
+        assert_eq!(drained["truncated_log"], false);
+        assert_eq!(drained["log_write_failed"], false);
+        assert!(drained["drained_at"].as_u64().unwrap() >= exit["ended_at"].as_u64().unwrap());
+    });
+}
+
+/// Existing truncation flags still hold with the fact files: >1 MiB of output
+/// hits the capture cap (`truncated`) and the per-log file cap
+/// (`truncated_log`), both recorded in `.drained` and state.json.
+#[cfg(unix)]
+#[test]
+fn background_large_output_still_flags_truncation() {
+    with_home("facts-trunc", |_| {
+        let spec = unirun::spec::ExecSpec {
+            command: "yes x | head -c 1100000".into(),
+            ..Default::default()
+        };
+        let st = unirun::session::start(&spec, "facts-trunc").expect("start");
+        let id = st.id.clone();
+        let dir = unirun::session::sessions_dir().join(&id);
+        let done = unirun::session::wait(&id, 15_000).expect("wait");
+        assert_eq!(done.status, "completed", "state: {:?}", done);
+        assert_eq!(done.exit_code, Some(0));
+        assert!(done.truncated, "capture cap flag: {:?}", done);
+        assert!(done.truncated_log, "log cap flag: {:?}", done);
+        assert_eq!(done.drain_timeout, Some(false), "state: {:?}", done);
+        let drained: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(".drained")).expect(".drained"))
+                .unwrap();
+        assert_eq!(drained["truncated"], true);
+        assert_eq!(drained["truncated_log"], true);
+        assert_eq!(drained["drain_timeout"], false);
+        assert!(dir.join("exit.json").exists());
+    });
+}
+
+/// A descendant that keeps writing must not turn the bounded drain into an
+/// unbounded wait: the runner's log thread stops on its stop flag even while
+/// chunks keep arriving, so `.drained`/state are published within the drain
+/// budget (far sooner than an endless writer would ever finish).
+#[cfg(unix)]
+#[test]
+fn background_continuous_output_cannot_unbound_the_drain() {
+    with_home("facts-stream", |home| {
+        let pid_file = home.join("writer.pid");
+        let command = format!(
+            "(while :; do printf 'xxxxxxxxxxxxxxxx\\n'; done) & echo $! > '{}'; echo started",
+            pid_file.display()
+        );
+        let spec = unirun::spec::ExecSpec {
+            command,
+            drain_ms: 250,
+            ..Default::default()
+        };
+        let st = unirun::session::start(&spec, "facts-stream").expect("start");
+        let id = st.id.clone();
+        let dir = unirun::session::sessions_dir().join(&id);
+        let started = std::time::Instant::now();
+        let done = unirun::session::wait(&id, 8_000).expect("wait");
+        let elapsed = started.elapsed();
+        // Stop the endless writer no matter how the assertions below go.
+        if let Ok(text) = std::fs::read_to_string(&pid_file) {
+            if let Ok(pid) = text.trim().parse::<i32>() {
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+        }
+        assert_eq!(done.status, "completed", "state: {:?}", done);
+        assert_eq!(done.exit_code, Some(0));
+        assert_eq!(
+            done.drain_timeout,
+            Some(true),
+            "the continuous writer must hit the drain deadline: {:?}",
+            done
+        );
+        assert_eq!(done.drained, Some(true), "state: {:?}", done);
+        assert_eq!(done.drain_pending, Some(false));
+        assert!(
+            elapsed < Duration::from_millis(5_000),
+            "the session must not wait for the endless writer: {elapsed:?}"
+        );
+        let exit: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("exit.json")).expect("exit.json"),
+        )
+        .unwrap();
+        let drained: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(".drained")).expect(".drained"))
+                .unwrap();
+        assert_eq!(exit["exit_code"], 0);
+        assert!(exit["ended_at"].as_u64().unwrap() > 0);
+        assert_eq!(exit["timed_out"], false);
+        assert_eq!(exit["aborted"], false);
+        assert_eq!(drained["drain_timeout"], true);
+        assert_eq!(
+            drained["truncated_log"], done.truncated_log,
+            "state.json and .drained must agree on the log flag: {drained}"
+        );
+        assert!(
+            drained["drained_at"].as_u64().unwrap() >= exit["ended_at"].as_u64().unwrap(),
+            "drained_at must not precede ended_at: {drained} vs {exit}"
+        );
+    });
+}
+
+/// Real fault window: kill the runner while it is draining (exit.json exists,
+/// `.drained` does not). The synthesized status must not be `completed` even
+/// for a zero exit, must keep the exit code, and must flag the unfinished
+/// drain.
+#[cfg(unix)]
+#[test]
+fn killing_the_runner_mid_drain_never_completes_the_session() {
+    with_home("facts-kill-runner", |home| {
+        let marker = home.join("release-pipe");
+        let command = format!(
+            "(while [ ! -f '{}' ]; do sleep 0.02; done) & echo started",
+            marker.display()
+        );
+        let spec = unirun::spec::ExecSpec {
+            command,
+            drain_ms: 10_000,
+            ..Default::default()
+        };
+        let st = unirun::session::start(&spec, "facts-kill-runner").expect("start");
+        let id = st.id.clone();
+        let dir = unirun::session::sessions_dir().join(&id);
+        let exit_path = dir.join("exit.json");
+        let mut appeared = false;
+        for _ in 0..250 {
+            if exit_path.exists() {
+                appeared = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(appeared, "exit.json must exist before the kill");
+        let mid = unirun::session::status(&id).expect("status mid-drain");
+        assert_eq!(mid.status, "draining", "state mid-drain: {:?}", mid);
+        assert_eq!(mid.exit_code, Some(0));
+        assert!(
+            !dir.join(".drained").exists(),
+            ".drained must not exist yet"
+        );
+        let pid = mid.pid.expect("runner pid");
+        let rc = unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        assert_eq!(rc, 0, "the runner kill must be delivered");
+
+        let deadline = std::time::Instant::now() + Duration::from_millis(6_000);
+        let got = loop {
+            let cur = unirun::session::status(&id).expect("status after kill");
+            if cur.is_terminal() {
+                break cur;
+            }
+            if std::time::Instant::now() >= deadline {
+                panic!("killed runner was not reconciled: {:?}", cur);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        // Let the pipe-holding grandchild exit so the test cleans up.
+        let _ = std::fs::write(&marker, b"release");
+
+        assert_ne!(got.status, "completed", "state: {:?}", got);
+        assert_eq!(got.status, "interrupted", "state: {:?}", got);
+        assert_eq!(got.exit_code, Some(0), "the exit code must be preserved");
+        assert_eq!(got.drained, Some(false));
+        assert_eq!(got.drain_pending, Some(true));
+        assert!(
+            !dir.join(".drained").exists(),
+            "the killed runner must not leave a drain fact behind"
+        );
+        let hint = got.hint.clone().unwrap_or_default();
+        assert!(
+            hint.contains("incomplete") && hint.contains("drain"),
+            "hint must flag the unfinished drain: {hint:?}"
+        );
+    });
+}

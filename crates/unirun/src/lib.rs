@@ -13,7 +13,8 @@
 //!   (fields are added, never removed or repurposed; a removed field would be a
 //!   major version);
 //! - [`exec::run`], [`exec::run_streaming`], [`exec::run_with_abort`],
-//!   [`exec::run_with_abort_streaming`] and [`exec::StreamChunk`];
+//!   [`exec::run_with_abort_streaming`], [`exec::run_streaming_with_exit_hook`],
+//!   [`exec::ExitFact`] and [`exec::StreamChunk`];
 //! - [`transport`]: [`SshTarget`], [`transport::ssh_run`],
 //!   [`transport::ssh_run_detached`], [`DetachedRun`];
 //! - [`probe::probe`], [`capabilities`], [`session`], [`recipe`],
@@ -49,8 +50,8 @@ pub mod transport;
 pub mod winrm;
 
 pub use exec::{
-    install_sigint_handler, reset_abort, run, run_streaming, run_with_abort,
-    run_with_abort_streaming,
+    install_sigint_handler, reset_abort, run, run_streaming, run_streaming_with_exit_hook,
+    run_with_abort, run_with_abort_streaming, ExitFact,
 };
 // NB: `probe::Capabilities` is the *host* matrix (shells/tools); the build's
 // own capability list is `capabilities::BuildCapabilities`, deliberately not
