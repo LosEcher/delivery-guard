@@ -82,7 +82,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-          key: aarch64-apple-darwin
+          key: macos-aarch64
 
       - name: Assert the tag matches CHANGELOG.md
         if: startsWith(github.ref, 'refs/tags/v')
