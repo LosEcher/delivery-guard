@@ -55,6 +55,12 @@ brew install LosEcher/tap/verify-gate
 brew install LosEcher/tap/unirun
 ```
 
+On Homebrew 7+, third-party taps must be trusted once first:
+
+```sh
+brew trust losecher/tap
+```
+
 Or use the helper script (installs all four into `~/.local/bin` by default):
 
 ```sh
