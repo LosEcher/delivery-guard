@@ -146,6 +146,10 @@ and stalls remain failures even when this option is present.
 `verify-gate policy` evaluates a **policy manifest** (guardrails) against a
 **run context** (JSON: what a run actually did) and returns the same strict
 exit code: `0` no violations · `1` at least one violation · `2` tool error **or inconclusive (every rule `na`)**.
+`run` and `policy` share one verdict fold (`Fold::judge`): `env_missing`/`tool_error`
+would be `inconclusive` (exit 2), and a real violation always outranks them. Policy
+does not execute commands today, so those two labels are unreachable there — the
+shared fold makes that explicit rather than leaving a second, divergent rule.
 This is the Policy pillar of the agent kernel: mechanical, declarative
 guardrails instead of prose conventions. The shape is modeled on InstantDB's
 CEL permission system (parse-time validation, explicit allow/deny, scoped

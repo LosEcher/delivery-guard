@@ -110,6 +110,7 @@ git diff --stat && git diff --check
 | gate | 默认 | 触发时先问自己 |
 |------|------|----------------|
 | `scope.containment` | — | formatter 改了 scope 外的文件？**这是 bug 信号，先查再放宽** |
+| `scope.reorder` | — | detail 点名了 `mod`/`use` 声明？rustfmt 把模块/导入排序跨过了 scope 边界——**把整段声明块纳入范围（或整文件）**，别只留半个移动 |
 | `budget.per_file_added` | 200 行/文件 | 你的改动本来就会让 rustfmt 重排大片？是 → 提高 |
 | `budget.diff_ratio` | 3.0 | formatter 新增是你新增的 3 倍以上？是 → 检查改动范围，或提高 |
 | `budget.max_files` | 5 | 你一次改了 >5 个文件？是 → 提高 |
@@ -141,7 +142,8 @@ fmtguard --scope-from-git --budget-max-added-lines 500 --budget-max-ratio 5.0
    所以"为什么失败"可以从台账里读出来，而不是只留在 stderr。
 8. **`replay` 的三种 verdict**：`ok` / `rejected` / **`error`**（有 `run_error`）/ **`interrupted`**
    （run_start 之后没有 report_emit：崩溃、被杀、日志被截断）。**`interrupted` 不是 `ok`**——
-   旧版本会把悬空 run 报成 ok，审计时别把"没记录"读成"成功"。
+   旧版本会把悬空 run 报成 ok，审计时别把"没记录"读成"成功"。`replay` 的退出码跟随记录的
+   verdict：`ok`→0 · `rejected`→1 · `error`/`interrupted`/缺 `verdict` 字段→2。
 9. **台账损坏自愈**：如果日志最后一行是半截写入（进程在 append 中途死掉），下一次运行会把
    整份日志改名成 `runs.jsonl.corrupt-<ts>`（取证保留）并另起新日志；不会在半截行后面继续追加。
 10. **保留策略**：`fmtguard log prune --keep-runs N` 或 `--older-than 7d`（二选一，缺省报错）；

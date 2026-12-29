@@ -349,7 +349,7 @@ grep -q '"ts":"' "$LOG" || fail "events carry no timestamp"
 grep -q '"verdict":"error"' "$LOG" || fail "aborted run wrote no error report_emit"
 RUNID=$(grep '"t":"run_start"' "$LOG" | tail -1 | python3 -c 'import sys,json;print(json.loads(sys.stdin.read())["run_id"])')
 OUT=$( cd "$D" && "$FG" replay "$RUNID" --emit json 2>/dev/null ); RC=$?
-[ "$RC" = 0 ] || fail "replay of the aborted run exited $RC"
+[ "$RC" = 2 ] || fail "replay of the aborted (error) run should exit 2, got $RC"
 echo "$OUT" | grep -q '"verdict": "error"' || fail "replay does not report the error verdict"
 echo "$OUT" | grep -q 'timed out' || fail "replay lost the failure reason"
 pass "aborted run is auditable from the event log"
@@ -911,6 +911,85 @@ elif cmp -s "$D/src/main.rs" "$WORK/g24-2.oracle"; then
   fail "KD-2 no longer reproduces: remove the entry or re-justify it"
 else
   pass "KD-2 (budget refusal is fail-closed: rustfmt would have written, we do not) still reproduces"
+fi
+
+# ---------------------------------------------------------------- gate 25
+# rustfmt's reorder_modules moves a declaration across several diff groups.
+# Keeping only the group that intersects the scope used to drop or duplicate
+# declarations with verdict ok (reported 2026-11-22, fmtguard 0.4.2). The run
+# must now be refused before anything is written, and naming the declaration.
+note "G25: a declaration reorder split across the scope is refused, not half-applied"
+
+G25="$WORK/g25"
+mkdir -p "$G25/src"
+python3 - "$G25/src/lib.rs" <<'PYEOF'
+import sys
+mods = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel",
+        "india", "juliet", "kilo", "lima", "mike", "november", "oscar", "papa",
+        "quebec", "romeo", "sierra", "zulu"]
+lines = ["pub mod %s;" % m for m in mods]
+lines.insert(1, "pub(crate) mod managed_files;")
+open(sys.argv[1], "w").write("\n".join(lines) + "\n")
+PYEOF
+cp "$G25/src/lib.rs" "$WORK/g25.before"
+cat > "$WORK/g25.json" <<'EOF'
+{ "base_ref": "HEAD",
+  "files": [ { "path": "src/lib.rs", "ranges": [{ "start": 2, "end": 2, "reason": "new module" }] } ] }
+EOF
+( cd "$G25" && "$FG" --changeset "$WORK/g25.json" --apply --no-log > "$WORK/g25.out" 2>"$WORK/g25.err" ); RC=$?
+if [ "$RC" != 1 ]; then
+  fail "G25: split reorder must be rejected (exit 1), got $RC ($(head -c 200 "$WORK/g25.err"))"
+elif ! cmp -s "$WORK/g25.before" "$G25/src/lib.rs"; then
+  fail "G25: a rejected split reorder changed the file"
+elif ! grep -q '"gate": "scope.reorder"' "$WORK/g25.out"; then
+  fail "G25: rejection must be the scope.reorder gate"
+elif ! grep -q 'managed_files' "$WORK/g25.out"; then
+  fail "G25: rejection must name the declaration (managed_files)"
+else
+  pass "G25: split reorder refused (exit 1, nothing written, declaration named)"
+fi
+
+# Widening the scope to cover the whole declaration block is the documented
+# escape hatch; it must succeed and keep exactly one copy of every declaration.
+cat > "$WORK/g25-wide.json" <<'EOF'
+{ "base_ref": "HEAD",
+  "files": [ { "path": "src/lib.rs", "ranges": [{ "start": 1, "end": 21, "reason": "whole declaration block" }] } ] }
+EOF
+( cd "$G25" && "$FG" --changeset "$WORK/g25-wide.json" --apply --no-log > "$WORK/g25-wide.out" 2>&1 ); RC=$?
+if [ "$RC" != 0 ]; then
+  fail "G25: whole-block scope should be accepted, got $RC ($(head -c 200 "$WORK/g25-wide.out"))"
+elif [ "$(grep -c '^pub(crate) mod managed_files;$' "$G25/src/lib.rs")" != 1 ]; then
+  fail "G25: whole-block apply lost or duplicated the declaration"
+else
+  pass "G25: whole-block scope formats and keeps the declaration exactly once"
+fi
+
+# ---------------------------------------------------------------- gate 26
+# replay used to exit 0 for every recorded verdict, so a rejected
+# run looked green to any script that only read the exit code. The exit code
+# must now be the verdict: ok 0 / rejected 1 / interrupted 2.
+note "G26: replay exits with the recorded verdict (ok 0 / rejected 1 / interrupted 2)"
+
+G26="$WORK/g26"
+make_fixture "$G26"
+git_init_commit "$G26"
+misformat_main "$G26"
+( cd "$G26" && "$FG" --scope-from-git --log "$WORK/g26.log" --emit json > "$WORK/g26-ok.json" 2>/dev/null ); RC_RUN_OK=$?
+RID_OK=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["run_id"])' "$WORK/g26-ok.json" 2>/dev/null)
+( cd "$G26" && "$FG" replay "$RID_OK" --log "$WORK/g26.log" --emit json >/dev/null 2>&1 ); RC_REPLAY_OK=$?
+( cd "$G26" && "$FG" --scope-from-git --budget-max-added-lines 1 --log "$WORK/g26.log" --emit json > "$WORK/g26-rej.json" 2>/dev/null ); RC_RUN_REJ=$?
+RID_REJ=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["run_id"])' "$WORK/g26-rej.json" 2>/dev/null)
+( cd "$G26" && "$FG" replay "$RID_REJ" --log "$WORK/g26.log" --emit json >/dev/null 2>&1 ); RC_REPLAY_REJ=$?
+printf '{"t":"run_start","run_id":"g26-ghost","dry_run":true}\n' > "$WORK/g26-ghost.log"
+( cd "$G26" && "$FG" replay g26-ghost --log "$WORK/g26-ghost.log" --emit json >/dev/null 2>&1 ); RC_REPLAY_GHOST=$?
+if [ "$RC_RUN_OK" != 0 ] || [ "$RC_REPLAY_OK" != 0 ]; then
+  fail "G26: an ok run must replay with exit 0 (run=$RC_RUN_OK replay=$RC_REPLAY_OK)"
+elif [ "$RC_RUN_REJ" != 1 ] || [ "$RC_REPLAY_REJ" != 1 ]; then
+  fail "G26: a rejected run must replay with exit 1 (run=$RC_RUN_REJ replay=$RC_REPLAY_REJ)"
+elif [ "$RC_REPLAY_GHOST" != 2 ]; then
+  fail "G26: an interrupted/dangling run must replay with exit 2, got $RC_REPLAY_GHOST"
+else
+  pass "G26: replay exit codes match the recorded verdict (0/1/2)"
 fi
 
 # ---------------------------------------------------------------- summary

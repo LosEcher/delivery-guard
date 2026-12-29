@@ -22,6 +22,10 @@ pub struct FileReport {
     pub min_cross_gap: Option<usize>,
     pub kept_lines: usize,
     pub scope_lines: usize,
+    /// Declarations whose reorder was split across the scope boundary; the
+    /// `scope.reorder` gate rejects the run and names them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cross_scope_moves: Vec<String>,
     pub hunk_context: usize,
     /// fmt-check results (P1d): `None` = the check did not run for this file.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -89,6 +93,7 @@ pub fn build_report(
             min_cross_gap: r.min_cross_gap,
             kept_lines: r.kept_lines,
             scope_lines: r.scope_lines,
+            cross_scope_moves: r.cross_scope_moves.clone(),
             hunk_context: r.hunk_context,
             in_scope_debt_hunks: r.in_scope_debt_hunks,
             fmt_clean: r.fmt_clean,

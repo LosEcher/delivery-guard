@@ -51,7 +51,17 @@ job" (`doctor`) and "the clip budget expired".
 4. **Fail-closed everywhere.** Not a repo, engine failure, budget overflow,
    expired clip budget, unreadable log — none of them write; each is an exit 2
    with an actionable message.
-5. **Event-sourced audit.** `.fmtguard/runs.jsonl` is the source of truth;
+5. **A declaration reorder is atomic.** rustfmt may sort `mod`/`use`/
+   `extern crate` declarations (`reorder_modules`/`reorder_imports`); one
+   logical move spans several diff groups. If any group intersects the scope
+   and a sibling does not, the run is rejected by the `scope.reorder` gate
+   (exit 1, nothing written) and the declarations are named. Keeping only the
+   in-scope half is never allowed: it silently deleted the caller's
+   `mod managed_files;` and duplicated a second declaration
+   (reported 2026-11-22, runs `run-1795343567757-0`, `run-1795346060786-0`). The caller
+   includes the whole declaration block in its ranges, or formats the whole
+   file.
+6. **Event-sourced audit.** `.fmtguard/runs.jsonl` is the source of truth;
    reports, patches and statistics are derived projections, and `replay`
    rebuilds a run's report/patch byte-for-byte. Failures leave evidence
    (`run_error`), a dangling `run_start` replays as `interrupted` — never as

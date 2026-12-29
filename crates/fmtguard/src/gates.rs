@@ -114,6 +114,29 @@ pub fn check(scope: &Scope, results: &[FormatResult], budget: &Budget) -> (bool,
         }
     }
 
+    // G0b — a rustfmt reorder of `mod`/`use`/`extern crate` declarations is one
+    // logical edit split across several diff groups. If the scope keeps one
+    // half, the clipped candidate is an invalid permutation (2026-11-22
+    // downstream report: a `mod` declaration deleted, another duplicated,
+    // exit 0). Refuse the whole run and name the declarations.
+    for r in results {
+        if r.cross_scope_moves.is_empty() {
+            continue;
+        }
+        gates.push(gate_fail(
+            "scope.reorder",
+            &r.path,
+            r.cross_scope_moves.len() as f64,
+            0.0,
+            &format!(
+                "rustfmt moves declaration(s) across the scope boundary ({}); keeping only part \
+                 of a reorder corrupts the module/import list. Include the whole declaration \
+                 block in the scope, or format the whole file. Nothing was written.",
+                r.cross_scope_moves.join(", ")
+            ),
+        ));
+    }
+
     // G1a — per-file added lines cap.
     for r in results {
         if !r.changed {
@@ -282,6 +305,7 @@ mod tests {
             min_cross_gap: None,
             kept_lines: 0,
             scope_lines: 0,
+            cross_scope_moves: Vec::new(),
             hunk_context: 3,
             fmt_clean: None,
             in_scope_debt_hunks: None,
@@ -548,6 +572,37 @@ mod tests {
         let g = find(&gates, "budget.per_file_added");
         assert!(g[0].detail.contains("spans 40 line(s)"), "{}", g[0].detail);
         assert!(g[0].detail.contains("--hunk-context 0"), "{}", g[0].detail);
+    }
+
+    #[test]
+    fn split_reorder_is_rejected_and_names_the_declaration() {
+        let s = scope(&[("src/lib.rs", Some(1))]);
+        let mut r = changed("src/lib.rs", 1);
+        r.cross_scope_moves = vec!["pub(crate) mod managed_files;".to_string()];
+        let (pass, gates) = check(&s, &[r], &Budget::default());
+        assert!(!pass, "a split declaration move must reject the run");
+        let g = find(&gates, "scope.reorder");
+        assert_eq!(g.len(), 1);
+        assert!(!g[0].pass);
+        assert!(
+            g[0].detail.contains("pub(crate) mod managed_files;"),
+            "{}",
+            g[0].detail
+        );
+        assert!(
+            g[0].detail.contains("Nothing was written"),
+            "{}",
+            g[0].detail
+        );
+    }
+
+    #[test]
+    fn no_reorder_conflict_adds_no_scope_reorder_gate() {
+        let s = scope(&[("src/lib.rs", Some(1))]);
+        let r = changed("src/lib.rs", 1);
+        let (pass, gates) = check(&s, &[r], &Budget::default());
+        assert!(pass);
+        assert!(find(&gates, "scope.reorder").is_empty());
     }
 
     #[test]

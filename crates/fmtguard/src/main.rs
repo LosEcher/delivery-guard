@@ -699,6 +699,7 @@ fn run(cfg: &Config, cwd: &Path) -> Result<i32, String> {
                         min_cross_gap: r.min_cross_gap,
                         kept_lines: r.kept_lines,
                         scope_lines: r.scope_lines,
+                        cross_scope_moves: r.cross_scope_moves.iter().map(String::as_str).collect(),
                         hunk_context: r.hunk_context,
                         patch: r.patch.as_deref(),
                     },
@@ -1017,6 +1018,7 @@ fn run_replay(args: &[String]) -> Result<i32, String> {
 
     let report = replay::replay(&run_id, &log).map_err(|e| e.to_string())?;
     emit_output(&report, emit);
+    let code = replay_exit_code(&report.verdict);
     eprintln!(
         "fmtguard replay {run_id}: verdict {} — {} file(s) changed, +{} −{}",
         report.verdict,
@@ -1024,7 +1026,25 @@ fn run_replay(args: &[String]) -> Result<i32, String> {
         report.stats.added_lines,
         report.stats.removed_lines
     );
-    Ok(0)
+    if code == 2 && report.verdict != "error" && report.verdict != "interrupted" {
+        eprintln!(
+            "fmtguard replay {run_id}: unknown verdict {:?} — cannot judge (exit 2)",
+            report.verdict
+        );
+    }
+    Ok(code)
+}
+
+/// Replay's exit code follows the verdict recorded in the log:
+/// `ok` → 0 · `rejected` → 1 · `error`/`interrupted`/anything unknown → 2.
+/// Before this, replay always exited 0, so a rejected run looked green to a
+/// script that only read the exit code, and a missing verdict defaulted to ok.
+fn replay_exit_code(verdict: &str) -> i32 {
+    match verdict {
+        "ok" => 0,
+        "rejected" => 1,
+        _ => 2,
+    }
 }
 
 /// `fmtguard log prune (--keep-runs N | --older-than DUR) [--log <path>]
@@ -1193,5 +1213,19 @@ mod tests {
     fn parse_args_rejects_unknown() {
         assert!(parse_args(&["--nope".to_string()]).is_err());
         assert!(parse_args(&["--emit".to_string(), "yaml".to_string()]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod replay_exit_tests {
+    use super::replay_exit_code;
+
+    #[test]
+    fn replay_exit_codes_follow_the_recorded_verdict() {
+        assert_eq!(replay_exit_code("ok"), 0);
+        assert_eq!(replay_exit_code("rejected"), 1);
+        assert_eq!(replay_exit_code("error"), 2);
+        assert_eq!(replay_exit_code("interrupted"), 2);
+        assert_eq!(replay_exit_code("something-unknown"), 2);
     }
 }

@@ -1,16 +1,16 @@
 # crates.io publishing
 
-## Current status (2026-12-29, updated after `verify-gate` 0.3.1 publish)
+## Current status (2026-12-29, release 0.1.2)
 
 | Crate (package name) | Version in this workspace | Latest on crates.io | Status |
 |---|---|---|---|
-| `sandbox-run-cli` (binary `sandbox-run`) | 0.1.3 | 0.1.3 | published |
-| `fmtguard` | 0.4.2 | 0.4.2 | published |
-| `unirun` | 0.5.0 | 0.5.0 | published |
-| `verify-gate` | 0.3.1 | 0.3.1 | published |
+| `sandbox-run-cli` (binary `sandbox-run`) | 0.1.4 | 0.1.4 | published |
+| `fmtguard` | 0.4.3 | 0.4.3 | published |
+| `unirun` | 0.6.0 | 0.6.0 | published |
+| `verify-gate` | 0.3.2 | 0.3.2 | published |
 
-`verify-gate` 0.3.1 was published to crates.io on 2026-12-29 after the launch
-token gap was resolved; all four workspace crate versions match crates.io.
+All four workspace crate versions for 0.1.2 match crates.io (published
+2026-12-29). `verify-gate` 0.3.1 had been published earlier the same day.
 
 ```sh
 cargo install --git https://github.com/LosEcher/delivery-guard --path crates/verify-gate

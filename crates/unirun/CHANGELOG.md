@@ -4,7 +4,7 @@ Release notes for `unirun`. The crate version, the git tag and the crates.io
 version are asserted to agree before a release is created (see CI's publish job),
 so a version listed here is a version that shipped.
 
-## Unreleased
+## 0.6.0
 
 ### Added
 

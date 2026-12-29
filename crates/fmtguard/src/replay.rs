@@ -73,7 +73,7 @@ pub fn replay(run_id: &str, log_path: &Path) -> Result<Report, ReplayError> {
     let mut files: Vec<FileReport> = Vec::new();
     let mut gates: Vec<GateResult> = Vec::new();
     let mut patch_parts: Vec<(String, String)> = Vec::new(); // (path, diff)
-    let mut verdict = "ok";
+    let mut verdict: &str = "interrupted";
     let mut mode = "dry-run";
     let mut error: Option<String> = None;
     let mut saw_report_emit = false;
@@ -144,6 +144,14 @@ pub fn replay(run_id: &str, log_path: &Path) -> Result<Report, ReplayError> {
                     min_cross_gap: v["min_cross_gap"].as_u64().map(|n| n as usize),
                     kept_lines: v["kept_lines"].as_u64().unwrap_or(0) as usize,
                     scope_lines: v["scope_lines"].as_u64().unwrap_or(0) as usize,
+                    cross_scope_moves: v["cross_scope_moves"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|x| x.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                     hunk_context: v["hunk_context"].as_u64().unwrap_or(3) as usize,
                     in_scope_debt_hunks: None,
                     fmt_clean: None,
@@ -183,7 +191,17 @@ pub fn replay(run_id: &str, log_path: &Path) -> Result<Report, ReplayError> {
             }
             "report_emit" => {
                 saw_report_emit = true;
-                verdict = v["verdict"].as_str().unwrap_or("ok");
+                // A missing verdict is not `ok`. Older/buggy logs may
+                // omit the field; an audit must read that as "could not judge".
+                match v["verdict"].as_str() {
+                    Some(recorded) => verdict = recorded,
+                    None => {
+                        verdict = "error";
+                        if error.is_none() {
+                            error = Some("report_emit has no verdict field".to_string());
+                        }
+                    }
+                }
                 stats.files_changed = v["files_changed"].as_u64().unwrap_or(0) as usize;
                 stats.added_lines = v["total_added"].as_u64().unwrap_or(0) as usize;
                 stats.removed_lines = v["total_removed"].as_u64().unwrap_or(0) as usize;
@@ -254,4 +272,65 @@ pub fn replay(run_id: &str, log_path: &Path) -> Result<Report, ReplayError> {
         patch,
         error,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn log_with(events: &[&str]) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let p = std::env::temp_dir().join(format!(
+            "fmtguard-replay-test-{}-{nanos}.jsonl",
+            std::process::id()
+        ));
+        let mut f = std::fs::File::create(&p).unwrap();
+        for e in events {
+            writeln!(f, "{e}").unwrap();
+        }
+        p
+    }
+
+    #[test]
+    fn missing_verdict_in_report_emit_is_error_not_ok() {
+        let p = log_with(&[
+            r#"{"t":"run_start","run_id":"r1","dry_run":true}"#,
+            r#"{"t":"report_emit","files_changed":0,"total_added":0,"total_removed":0}"#,
+        ]);
+        let rep = replay("r1", &p).unwrap();
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(rep.verdict, "error");
+        assert!(
+            rep.error
+                .as_deref()
+                .unwrap_or("")
+                .contains("no verdict field"),
+            "{:?}",
+            rep.error
+        );
+    }
+
+    #[test]
+    fn recorded_verdicts_survive_replay() {
+        for v in ["ok", "rejected"] {
+            let line = format!(r#"{{"t":"report_emit","verdict":"{v}","files_changed":0}}"#);
+            let p = log_with(&[r#"{"t":"run_start","run_id":"r2","dry_run":true}"#, &line]);
+            let rep = replay("r2", &p).unwrap();
+            let _ = std::fs::remove_file(&p);
+            assert_eq!(rep.verdict, v);
+        }
+    }
+
+    #[test]
+    fn dangling_run_is_interrupted_not_ok() {
+        let p = log_with(&[r#"{"t":"run_start","run_id":"r3","dry_run":true}"#]);
+        let rep = replay("r3", &p).unwrap();
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(rep.verdict, "interrupted");
+        assert!(rep.error.is_some());
+    }
 }

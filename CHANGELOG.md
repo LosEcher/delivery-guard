@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.2 — 2026-12-29
+
+- `fmtguard` 0.4.3 — refuse a rustfmt `mod`/`use` reorder that is split across
+  the scope boundary (`scope.reorder`, exit 1, nothing written, declarations
+  named); `replay` now exits with the recorded verdict (0/1/2) and a missing
+  verdict is `error`, not `ok`.
+- `verify-gate` 0.3.2 — one shared verdict fold for `run` and `policy`; an
+  unjudgeable policy result would be `inconclusive` (exit 2), consistent with
+  `run`.
+- `unirun` 0.6.0 — `unirun lint` and the heredoc guard on every execution
+  surface (previously listed under Unreleased).
+- `sandbox-run` 0.1.4 — the commits after v0.1.3 (docker reuse fail-closed,
+  setup timing in the ledger, changeset unknown-key fail-closed, backend
+  registry, remaining Miri gates).
+
 ## 0.1.1 — 2026-12-29
 
 Expanded the release binary matrix and install paths.

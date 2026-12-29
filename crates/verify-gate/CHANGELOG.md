@@ -1,12 +1,30 @@
 # Changelog
 
 Notable changes to `verify-gate`, newest first. Versions follow SemVer and there
-is **one** version string: `Cargo.toml` (`0.3.1`), the exit-code contract in
+is **one** version string: `Cargo.toml` (`0.3.2`), the exit-code contract in
 `README.md`, and this file move together, and the release tag is `vX.Y.Z`.
 
 Tag state: `v0.1.0` (2026-08-22) and `v0.2.0` (2026-08-23) are tagged. `0.3.0`
-was bumped in `a1fbb83` (2026-10-30) but never tagged; it is recorded below for
-the record, and `v0.3.1` is the next tag to cut.
+was bumped in `a1fbb83` (2026-10-30) but never tagged. `0.3.1` and `0.3.2` ship
+from the `delivery-guard` workspace; the suite tag is `vX.Y.Z` (e.g. `v0.1.2`).
+
+## [0.3.2] — 2026-12-29
+
+### Changed
+
+- `run` and `policy` now share one verdict fold (`Fold::judge`). `policy` still
+  cannot produce `env_missing`/`tool_error` today (it executes no commands),
+  but the fold now defines those as `inconclusive` (exit 2) — the same rule as
+  `run` — instead of counting them as failures. A real violation still
+  outranks "could not judge".
+- `check.rs`'s documented result shape now lists the six actual per-check
+  labels (`pass | fail | stalled | env_missing | tool_error | na`) and says
+  the CLI three-state is the fold, not the enum.
+
+### Tests
+
+- `Fold::judge` unit test covers pass / all-na / fail / unjudgeable /
+  fail-outranks-unjudgeable / silence ratchet / empty manifest.
 
 ## [0.3.1] — 2026-11-07
 

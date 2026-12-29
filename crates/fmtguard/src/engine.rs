@@ -100,6 +100,7 @@ pub fn format_file_e1(
         min_cross_gap: clip.min_cross_gap,
         kept_lines: clip.kept_lines,
         scope_lines: clip.scope_lines,
+        cross_scope_moves: clip.cross_scope_moves,
         hunk_context: 3,
         fmt_clean: None,
         in_scope_debt_hunks: None,
@@ -203,6 +204,10 @@ pub struct FormatResult {
     /// Lines the kept hunks actually span vs the lines the caller declared.
     pub kept_lines: usize,
     pub scope_lines: usize,
+    /// Declaration lines whose reorder was split across the scope boundary.
+    /// Non-empty ⇒ gates must refuse the run: the clipped candidate would be
+    /// half of a `mod`/`use` permutation (see `ClipOutcome::cross_scope_moves`).
+    pub cross_scope_moves: Vec<String>,
     /// The diff context this run grouped with (`--hunk-context`).
     pub hunk_context: usize,
     /// Filled in by the fmt-check gate when it runs; `None` = not checked.
@@ -561,9 +566,80 @@ pub struct ClipOutcome {
     /// hunk merging (dense debt) rather than by the formatter running wild.
     pub kept_lines: usize,
     pub scope_lines: usize,
+    /// Declaration lines (`mod`/`use`/`extern crate`, including `pub...`
+    /// forms) moved by rustfmt where one half of the move is in scope and the
+    /// other half is not. Keeping only the in-scope half corrupts the module
+    /// or import list (reported 2026-11-22: a `mod` declaration deleted,
+    /// another duplicated, verdict still `ok`). A gate refuses the run when
+    /// this is non-empty.
+    pub cross_scope_moves: Vec<String>,
     /// True when the diff deadline was reached: the result is an approximation
     /// and must not be applied.
     pub deadline_hit: bool,
+}
+
+/// rustfmt reorders `mod` / `use` / `extern crate` declarations (its
+/// `reorder_modules` and `reorder_imports` passes). A declaration that changes
+/// position appears as a Delete in one diff group and an identical Insert in
+/// another; clipping may split those two groups across the scope boundary.
+/// Only declaration lines are tracked here: matching arbitrary moved lines
+/// would connect unrelated hunks through common braces or blank lines.
+fn is_reorderable_declaration(line: &str) -> bool {
+    let t = line.trim();
+    let t = if let Some(rest) = t.strip_prefix("pub ") {
+        rest
+    } else if let Some(rest) = t.strip_prefix("pub(") {
+        match rest.find(')') {
+            Some(close) => rest[close + 1..].trim_start(),
+            None => return false,
+        }
+    } else {
+        t
+    };
+    t.starts_with("mod ") || t.starts_with("use ") || t.starts_with("extern crate ")
+}
+
+fn push_declaration_lines(lines: &[&str], start: usize, len: usize, out: &mut Vec<String>) {
+    let end = start.saturating_add(len);
+    if let Some(slice) = lines.get(start..end) {
+        for line in slice {
+            if is_reorderable_declaration(line) {
+                out.push(line.trim().to_string());
+            }
+        }
+    }
+}
+
+/// Declarations deleted / inserted by one diff group.
+fn group_declaration_moves(
+    old_lines: &[&str],
+    new_lines: &[&str],
+    group: &[DiffOp],
+) -> (Vec<String>, Vec<String>) {
+    let mut deleted = Vec::new();
+    let mut inserted = Vec::new();
+    for op in group {
+        match *op {
+            DiffOp::Delete {
+                old_index, old_len, ..
+            } => push_declaration_lines(old_lines, old_index, old_len, &mut deleted),
+            DiffOp::Insert {
+                new_index, new_len, ..
+            } => push_declaration_lines(new_lines, new_index, new_len, &mut inserted),
+            DiffOp::Replace {
+                old_index,
+                old_len,
+                new_index,
+                new_len,
+                ..
+            } => {
+                push_declaration_lines(old_lines, old_index, old_len, &mut deleted);
+                push_declaration_lines(new_lines, new_index, new_len, &mut inserted);
+            }
+            DiffOp::Equal { .. } => {}
+        }
+    }
+    (deleted, inserted)
 }
 
 /// Build the clipped patch for one file. `context` is the diff context used for
@@ -584,11 +660,42 @@ fn build_clipped(
             .diff_lines(original, formatted)
     };
     let groups = diff.grouped_ops(context);
+    let old_lines: Vec<&str> = original.lines().collect();
+    let new_lines: Vec<&str> = formatted.lines().collect();
+    let in_scope: Vec<bool> = groups
+        .iter()
+        .map(|group| group_in_scope(group, ranges))
+        .collect();
+    let moves: Vec<(Vec<String>, Vec<String>)> = groups
+        .iter()
+        .map(|group| group_declaration_moves(&old_lines, &new_lines, group))
+        .collect();
+    // A reorder is one logical edit split across several diff groups. If any
+    // group touches the scope while a sibling group does not, keeping the
+    // in-scope half yields an invalid permutation; report the declarations so
+    // the gate can refuse the whole run before anything is written.
+    let mut cross_scope_moves: Vec<String> = Vec::new();
+    for (i, _) in groups.iter().enumerate() {
+        if !in_scope[i] {
+            continue;
+        }
+        for (j, _) in groups.iter().enumerate() {
+            if in_scope[j] {
+                continue;
+            }
+            for line in moves[i].0.iter().chain(moves[i].1.iter()) {
+                let moved_elsewhere = moves[j].0.contains(line) || moves[j].1.contains(line);
+                if moved_elsewhere && !cross_scope_moves.contains(line) {
+                    cross_scope_moves.push(line.clone());
+                }
+            }
+        }
+    }
     let mut kept: Vec<Vec<DiffOp>> = Vec::new();
     let mut added = 0usize;
     let mut removed = 0usize;
-    for group in &groups {
-        if group_in_scope(group, ranges) {
+    for (gi, group) in groups.iter().enumerate() {
+        if in_scope[gi] {
             kept.push(group.clone());
             for op in group {
                 match op {
@@ -671,6 +778,7 @@ fn build_clipped(
         min_cross_gap,
         kept_lines,
         scope_lines,
+        cross_scope_moves,
         deadline_hit: diff_timeout_secs > 0
             && started.elapsed() >= std::time::Duration::from_secs(diff_timeout_secs),
     }
@@ -813,6 +921,7 @@ pub fn format_file(
             min_cross_gap: None,
             kept_lines: 0,
             scope_lines: 0,
+            cross_scope_moves: Vec::new(),
             hunk_context: engine.hunk_context,
             fmt_clean: None,
             in_scope_debt_hunks: None,
@@ -870,6 +979,7 @@ pub fn format_file(
         min_cross_gap: clip.min_cross_gap,
         kept_lines: clip.kept_lines,
         scope_lines: clip.scope_lines,
+        cross_scope_moves: clip.cross_scope_moves,
         hunk_context: engine.hunk_context,
         fmt_clean: None,
         in_scope_debt_hunks: None,
@@ -1049,6 +1159,47 @@ mod tests {
         let c = build_clipped(original, formatted, &[r(3, 3)], 3, 0);
         assert_eq!(c.hunks_kept, 1);
         assert!(c.patch.contains("+X"));
+    }
+
+    // Minimal reduction of the 2026-11-22 reproduction (fmtguard 0.4.2,
+    // run-1795343567757-0): adding a module makes rustfmt move it to
+    // its sorted position. Keeping only the in-scope delete half removed the
+    // caller's declaration and still reported `ok`. The clipper must flag the
+    // split move so the gate refuses instead of emitting half a permutation.
+    fn reorder_pair() -> (&'static str, &'static str) {
+        let original = "pub mod alpha;\npub(crate) mod managed_files;\npub mod bravo;\npub mod charlie;\npub mod delta;\npub mod echo;\npub mod foxtrot;\npub mod golf;\npub mod hotel;\npub mod india;\npub mod juliet;\npub mod kilo;\n";
+        let formatted = "pub mod alpha;\npub mod bravo;\npub mod charlie;\npub mod delta;\npub mod echo;\npub mod foxtrot;\npub mod golf;\npub mod hotel;\npub mod india;\npub mod juliet;\npub mod kilo;\npub(crate) mod managed_files;\n";
+        (original, formatted)
+    }
+
+    #[test]
+    fn reorder_split_across_scope_is_detected() {
+        let (original, formatted) = reorder_pair();
+        let c = build_clipped(original, formatted, &[r(2, 2)], 3, 0);
+        assert_eq!(c.hunks_total, 2, "the move must be two separate hunks");
+        assert_eq!(c.hunks_kept, 1);
+        assert!(
+            c.cross_scope_moves
+                .iter()
+                .any(|l| l == "pub(crate) mod managed_files;"),
+            "the split declaration must be named: {:?}",
+            c.cross_scope_moves
+        );
+    }
+
+    #[test]
+    fn reorder_has_no_conflict_when_the_declaration_block_is_in_scope() {
+        let (original, formatted) = reorder_pair();
+        // No ranges = the caller declared the whole file (the G23 path).
+        let c = build_clipped(original, formatted, &[], 3, 0);
+        assert!(c.cross_scope_moves.is_empty());
+        assert_eq!(c.new_content, formatted);
+        assert_eq!(
+            c.new_content
+                .matches("pub(crate) mod managed_files;")
+                .count(),
+            1
+        );
     }
 
     /// Regression for the P0-1 deadlock: a child that writes far more than one

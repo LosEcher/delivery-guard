@@ -68,6 +68,9 @@ pub enum Event<'a> {
         min_cross_gap: Option<usize>,
         kept_lines: usize,
         scope_lines: usize,
+        /// Declarations whose reorder was split across the scope boundary.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        cross_scope_moves: Vec<&'a str>,
         hunk_context: usize,
         /// Clipped unified diff for this file; stored so `fmtguard replay`
         /// can rebuild the original patch byte-for-byte.
@@ -204,6 +207,7 @@ mod tests {
             min_cross_gap: None,
             kept_lines: 0,
             scope_lines: 0,
+            cross_scope_moves: Vec::new(),
             hunk_context: 3,
             patch: None,
         };

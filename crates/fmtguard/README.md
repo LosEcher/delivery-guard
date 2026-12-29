@@ -36,6 +36,9 @@ agent edit ──► VCS diff / explicit changeset ──► rustfmt (whole file
    *transformation*, not a file writer.
 3. **Mechanical gates (L3)** — every check is an exit code, not prose:
    - `scope.containment`: formatted files ⊆ scoped files;
+   - `scope.reorder`: a rustfmt `mod`/`use`/`extern crate` reorder that is
+      split across the scope boundary is refused (keeping half of a move deletes
+      or duplicates declarations — reported 2026-11-22);
    - `budget.per_file_added` (default 200 added lines/file);
    - `budget.diff_ratio` (default 3× the caller's own added lines);
    - `budget.max_files` (default 5);

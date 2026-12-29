@@ -1,7 +1,9 @@
 //! Check executors — run one assertion against reality and produce an
 //! outcome. Execution semantics reuse the unirun/sandbox-run family:
-//! per-check timeout, output cap with keep-tail truncation, and a strict
-//! three-state result (pass | fail | na).
+//! per-check timeout, output cap with keep-tail truncation, and a six-state
+//! per-check result (`pass | fail | stalled | env_missing | tool_error | na`).
+//! The CLI's three-state verdict (0 pass / 1 fail / 2 could-not-judge) is a
+//! fold of those results in `Fold::judge` — not the enum itself.
 
 use std::io::Read;
 use std::path::Path;

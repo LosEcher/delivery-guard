@@ -23,6 +23,45 @@ use crate::events::Event;
 use crate::manifest::Manifest;
 use crate::policy::{PolicyManifest, RunContext};
 
+/// Result-class counts folded into the tool's three-state verdict.
+///
+/// `run` and `policy` used to have their own ad-hoc verdict/exit folds. This is
+/// the one fold both commands call.
+/// `policy` cannot produce `EnvMissing`/`ToolError` today (it executes no
+/// commands), but the fold still defines what would happen if it did: they are
+/// "could not judge" (exit 2), never a failed check and never a pass.
+#[derive(Debug, Clone, Copy, Default)]
+struct Fold {
+    pass: usize,
+    failed: usize,
+    unjudgeable: usize,
+    na: usize,
+}
+
+impl Fold {
+    fn total(&self) -> usize {
+        self.pass + self.failed + self.unjudgeable + self.na
+    }
+
+    /// Every check was `na` (disabled / scope mismatch): nothing was judged.
+    fn all_na(&self) -> bool {
+        self.total() > 0 && self.pass == 0 && self.failed == 0 && self.unjudgeable == 0
+    }
+
+    /// `(verdict, exit code)` for this round. A real failure always outranks
+    /// "could not judge"; `silenced` is the run-only silence ratchet and is 0
+    /// for `policy`.
+    fn judge(&self, silenced: usize) -> (&'static str, u8) {
+        if self.failed > 0 {
+            ("fail", 1)
+        } else if self.unjudgeable > 0 || self.all_na() || silenced > 0 {
+            ("inconclusive", 2)
+        } else {
+            ("pass", 0)
+        }
+    }
+}
+
 const USAGE: &str = "\
 verify-gate — declarative verification manifest executor (+ policy-gate).
 
@@ -460,13 +499,13 @@ fn cmd_run(cfg: Config) -> Result<u8, String> {
         None => Vec::new(),
     };
 
-    let verdict = if failed > 0 {
-        "fail"
-    } else if unjudgeable > 0 || all_inconclusive || !silenced.is_empty() {
-        "inconclusive"
-    } else {
-        "pass"
+    let counts = Fold {
+        pass,
+        failed,
+        unjudgeable,
+        na,
     };
+    let (verdict, exit_code) = counts.judge(silenced.len());
     if env_missing > 0 {
         // 点名：修 PATH 的人要按名字找。名字取自**检查名 + 引擎抽出的命令名**
         // （引擎把命令名写进了 detail，这里不再重复解析输出）。
@@ -555,13 +594,7 @@ fn cmd_run(cfg: Config) -> Result<u8, String> {
     // 退出码优先级：**漂移(1) 只在真的判过并有检查不符时**成立；其余判不了的情形
     // 一律 2 —— 缺件(env_missing)、引擎错(tool_error)、全 na、新静音。
     // 顺序不能反：只要有一条真失败，就不该被"判不了"盖掉（否则 1 永远出不来）。
-    Ok(if failed > 0 {
-        1
-    } else if unjudgeable > 0 || all_inconclusive || !rep.silenced.is_empty() {
-        2
-    } else {
-        0
-    })
+    Ok(exit_code)
 }
 
 fn cmd_policy(cfg: PolicyConfig) -> Result<u8, String> {
@@ -606,18 +639,20 @@ fn cmd_policy(cfg: PolicyConfig) -> Result<u8, String> {
 
     let results = policy::evaluate(&manifest, &ctx).map_err(|e| format!("policy evaluate: {e}"))?;
 
+    let mut pass = 0usize;
     let mut failed = 0usize;
+    let mut unjudgeable = 0usize;
     let mut na = 0usize;
     for (index, name, kind, outcome) in &results {
         match outcome.result {
-            Res::Pass => {}
+            Res::Pass => pass += 1,
             Res::Fail => failed += 1,
-            // policy 目前不执行命令、不会产生 stalled；真出现了也按失败算（fail-closed），
-            // 不让新状态静默漏计。
+            // Stalled is a failure class in `run` too (exit 1), not "na".
             Res::Stalled => failed += 1,
-            // 同理：policy 模式不跑 cmd，env_missing / tool_error 不可达；真出现即
-            // 说明引擎行为变了 —— fail-closed，宁可红也不静默放过。
-            Res::EnvMissing | Res::ToolError => failed += 1,
+            // policy executes no commands today, so these are unreachable; if
+            // the engine ever emits one here, fold it as "could not judge"
+            // (exit 2) — the same rule as `run`, not a fake failure.
+            Res::EnvMissing | Res::ToolError => unjudgeable += 1,
             Res::Na => na += 1,
         }
         events::append(
@@ -645,17 +680,16 @@ fn cmd_policy(cfg: PolicyConfig) -> Result<u8, String> {
     }
 
     let duration_ms = events::now_ms().saturating_sub(started_at);
-    // 与 cmd_run 同一判据（见 cmd_run 处的长注释）：全部 na ≠ 通过。
-    let total = results.len();
-    let pass = total.saturating_sub(failed + na);
-    let all_inconclusive = total > 0 && failed == 0 && pass == 0;
-    let verdict = if failed > 0 {
-        "fail"
-    } else if all_inconclusive {
-        "inconclusive"
-    } else {
-        "pass"
+    // Same fold as cmd_run (see `Fold`): all-na ≠ pass, unjudgeable ≠ fail.
+    let counts = Fold {
+        pass,
+        failed,
+        unjudgeable,
+        na,
     };
+    let (verdict, exit_code) = counts.judge(0);
+    let total = counts.total();
+    let all_inconclusive = counts.all_na();
     if all_inconclusive {
         eprintln!(
             "verify-gate: 全部 {total} 条检查都是 na（disabled 或 scope 不匹配）—— \
@@ -693,13 +727,7 @@ fn cmd_policy(cfg: PolicyConfig) -> Result<u8, String> {
     }
 
     // inconclusive 与 tool error 同用退出码 2：含义都是"判不了，不是通过"。
-    Ok(if failed > 0 {
-        1
-    } else if all_inconclusive {
-        2
-    } else {
-        0
-    })
+    Ok(exit_code)
 }
 
 fn cmd_status(log: &Path, limit: usize) -> Result<(), String> {
@@ -773,4 +801,36 @@ fn cmd_log(log: &Path, run_id: &str) -> Result<(), String> {
         println!("  ⚠ run has no finish event — repaired as interrupted (crash?)");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod fold_tests {
+    use super::Fold;
+
+    fn f(pass: usize, failed: usize, unjudgeable: usize, na: usize) -> Fold {
+        Fold {
+            pass,
+            failed,
+            unjudgeable,
+            na,
+        }
+    }
+
+    #[test]
+    fn one_fold_serves_run_and_policy() {
+        assert_eq!(f(1, 0, 0, 0).judge(0), ("pass", 0));
+        assert_eq!(f(0, 0, 0, 3).judge(0), ("inconclusive", 2));
+        assert_eq!(f(1, 1, 0, 0).judge(0), ("fail", 1));
+        // A real failure outranks "could not judge".
+        assert_eq!(f(0, 1, 1, 0).judge(0), ("fail", 1));
+        // Policy-side unreachable states now have the same explicit meaning:
+        assert_eq!(f(0, 0, 1, 0).judge(0), ("inconclusive", 2));
+        assert_eq!(f(1, 0, 1, 0).judge(0), ("inconclusive", 2));
+        // Silence ratchet is run-only (policy passes 0).
+        assert_eq!(f(2, 0, 0, 0).judge(1), ("inconclusive", 2));
+        // Empty manifest: unchanged contract (manifest validation guards it).
+        assert_eq!(f(0, 0, 0, 0).judge(0), ("pass", 0));
+        assert!(f(0, 0, 0, 2).all_na());
+        assert!(!f(1, 0, 0, 2).all_na());
+    }
 }
