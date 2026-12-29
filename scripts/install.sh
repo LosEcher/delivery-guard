@@ -23,13 +23,16 @@ case "$os" in
 esac
 case "$arch" in
     x86_64|amd64) arch_name="x86_64" ;;
-    arm64|aarch64)
-        if [ "$os_name" = "macos" ]; then arch_name="aarch64"; else
-            echo "install.sh: only linux-x86_64 and macos-aarch64 assets are published; build from source for $os/$arch" >&2
-            exit 2
-        fi ;;
+    arm64|aarch64) arch_name="aarch64" ;;
     *) echo "install.sh: unsupported arch: $arch" >&2; exit 2 ;;
 esac
+platform="${os_name}-${arch_name}"
+if [ "$os_name" = "linux" ]; then
+    # Prefer the static musl build on musl-based distros (Alpine, ...).
+    if ldd --version 2>&1 | grep -qi musl; then
+        platform="${platform}-musl"
+    fi
+fi
 
 if [ "$VERSION" = "latest" ]; then
     base="https://github.com/$REPO/releases/latest/download"
@@ -39,7 +42,7 @@ fi
 
 mkdir -p "$DESTDIR"
 for tool in $TOOLS; do
-    asset="${tool}-${os_name}-${arch_name}"
+    asset="${tool}-${platform}"
     tmp="$DESTDIR/.${tool}.download"
     echo "fetching $asset …"
     curl -fLsS -o "$tmp" "$base/$asset"

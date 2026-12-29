@@ -8,6 +8,9 @@ on:
 env:
   CARGO_TERM_COLOR: always
   TOOLS: sandbox-run fmtguard verify-gate unirun
+  # Platform suffixes are the asset-name contract: <tool>-<suffix>[.exe].
+  # Keep this list in sync with the build jobs below and with publish.
+  PLATFORMS: linux-x86_64 linux-aarch64 linux-x86_64-musl linux-aarch64-musl macos-aarch64 macos-x86_64 windows-x86_64
 
 jobs:
   build:
@@ -18,6 +21,24 @@ jobs:
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             suffix: linux-x86_64
+          - os: ubuntu-22.04
+            target: aarch64-unknown-linux-gnu
+            suffix: linux-aarch64
+            apt: gcc-aarch64-linux-gnu
+            linker: aarch64-linux-gnu-gcc
+            qemu: qemu-aarch64-static
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-musl
+            suffix: linux-x86_64-musl
+            apt: musl-tools
+            linker: musl-gcc
+          - os: ubuntu-22.04
+            target: aarch64-unknown-linux-musl
+            suffix: linux-aarch64-musl
+            apt: qemu-user-static
+            linker: rust-lld
+            rustflags: -C link-self-contained=yes
+            qemu: qemu-aarch64-static
           - os: windows-2022
             target: x86_64-pc-windows-msvc
             suffix: windows-x86_64
@@ -43,6 +64,25 @@ jobs:
             echo "CHANGELOG.md has no '## ${version}' section"; exit 1; }
           echo "tag ${GITHUB_REF_NAME} documented in CHANGELOG.md"
 
+      - name: Install cross toolchain
+        if: matrix.apt != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y ${{ matrix.apt }}
+
+      - name: Configure cross linker
+        if: matrix.linker != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          var="CARGO_TARGET_$(echo '${{ matrix.target }}' | tr 'a-z-' 'A-Z_')_LINKER"
+          echo "${var}=${{ matrix.linker }}" >> "$GITHUB_ENV"
+          if [ -n "${{ matrix.rustflags }}" ]; then
+            echo "CARGO_TARGET_$(echo '${{ matrix.target }}' | tr 'a-z-' 'A-Z_')_RUSTFLAGS=${{ matrix.rustflags }}" >> "$GITHUB_ENV"
+          fi
+
       - name: Build release binaries
         shell: bash
         run: |
@@ -56,12 +96,18 @@ jobs:
           mkdir -p dist
           ext=""
           if [ "${{ runner.os }}" = "Windows" ]; then ext=".exe"; fi
+          qemu=""
+          if [ -n "${{ matrix.qemu }}" ]; then qemu="${{ matrix.qemu }}"; fi
           for tool in $TOOLS; do
             src="target/${{ matrix.target }}/dist/${tool}${ext}"
             asset="${tool}-${{ matrix.suffix }}${ext}"
             test -f "$src" || { echo "missing built binary: $src"; exit 1; }
             cp "$src" "dist/$asset"
-            "./dist/$asset" --version
+            if [ -n "$qemu" ]; then
+              "$qemu" "./dist/$asset" --version
+            else
+              "./dist/$asset" --version
+            fi
           done
           ls -la dist/
 
@@ -72,17 +118,27 @@ jobs:
           if-no-files-found: error
 
   build-macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            suffix: macos-aarch64
+            runnable: true
+          - target: x86_64-apple-darwin
+            suffix: macos-x86_64
+            runnable: false
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.97.0
         with:
-          targets: aarch64-apple-darwin
+          targets: ${{ matrix.target }}
           components: rustfmt
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-          key: macos-aarch64
+          key: ${{ matrix.target }}
 
       - name: Assert the tag matches CHANGELOG.md
         if: startsWith(github.ref, 'refs/tags/v')
@@ -94,11 +150,11 @@ jobs:
             echo "CHANGELOG.md has no '## ${version}' section"; exit 1; }
           echo "tag ${GITHUB_REF_NAME} documented in CHANGELOG.md"
 
-      - name: Build release binaries (macOS arm64)
+      - name: Build release binaries (macOS ${{ matrix.suffix }})
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --profile dist --workspace --locked --target aarch64-apple-darwin
+          cargo build --profile dist --workspace --locked --target ${{ matrix.target }}
 
       - name: Stage and smoke-test assets
         shell: bash
@@ -106,17 +162,26 @@ jobs:
           set -euo pipefail
           mkdir -p dist
           for tool in $TOOLS; do
-            src="target/aarch64-apple-darwin/dist/${tool}"
-            asset="${tool}-macos-aarch64"
+            src="target/${{ matrix.target }}/dist/${tool}"
+            asset="${tool}-${{ matrix.suffix }}"
             test -f "$src" || { echo "missing built binary: $src"; exit 1; }
             cp "$src" "dist/$asset"
-            "./dist/$asset" --version
+            if [ "${{ matrix.runnable }}" = "true" ] || arch -x86_64 /usr/bin/true 2>/dev/null; then
+              if [ "${{ matrix.runnable }}" = "true" ]; then
+                "./dist/$asset" --version
+              else
+                arch -x86_64 "./dist/$asset" --version
+              fi
+            else
+              echo "rosetta unavailable; verifying binary format for $asset"
+              file "./dist/$asset" | grep -q "Mach-O 64-bit executable x86_64"
+            fi
           done
           ls -la dist/
 
       - uses: actions/upload-artifact@v4
         with:
-          name: assets-aarch64-apple-darwin
+          name: assets-${{ matrix.target }}
           path: dist/
           if-no-files-found: error
 
@@ -132,14 +197,29 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: Checksums
+      - name: Verify asset contract and generate checksums
         run: |
           set -euo pipefail
           cd dist
+          expected=0
+          for tool in $TOOLS; do
+            ext=""
+            for platform in $PLATFORMS; do
+              case "$platform" in
+                windows-*) ext=".exe" ;;
+                *) ext="" ;;
+              esac
+              asset="${tool}-${platform}${ext}"
+              test -f "$asset" || { echo "missing expected asset: $asset"; exit 1; }
+              expected=$((expected + 1))
+            done
+          done
           ls -1 | sort
           count=$(ls -1 | wc -l | tr -d ' ')
-          test "$count" -eq 12 || { echo "expected 12 assets, got $count"; exit 1; }
-          sha256sum * > SHA256SUMS
+          test "$count" -eq "$expected" || { echo "expected $expected assets, got $count"; exit 1; }
+          sha256sum * > /tmp/SHA256SUMS
+          mv /tmp/SHA256SUMS SHA256SUMS
+          cat SHA256SUMS
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}

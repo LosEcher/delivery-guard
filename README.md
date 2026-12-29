@@ -33,15 +33,26 @@ Never treat `2` as `1`: "could not judge" is not "drift".
 
 ### Prebuilt binaries (GitHub Releases)
 
-Every release attaches 12 assets (`<tool>-<os>-<arch>[.exe]`; see the
-[latest release](https://github.com/LosEcher/delivery-guard/releases/latest)):
+Every release attaches 28 assets — 4 tools × 7 platforms
+(`<tool>-<os>-<arch>[-musl][.exe]`): Linux x86_64 and aarch64 (glibc and
+static musl), macOS aarch64 and x86_64, and Windows x86_64. See the
+[latest release](https://github.com/LosEcher/delivery-guard/releases/latest).
 
 ```sh
-# Linux x86_64 / macOS arm64 — pick the asset that matches your machine
+# pick the asset that matches your machine, e.g. Linux x86_64:
 curl -fL -o sandbox-run \
   https://github.com/LosEcher/delivery-guard/releases/latest/download/sandbox-run-linux-x86_64
 chmod +x sandbox-run
 ./sandbox-run --version
+```
+
+### Homebrew (macOS and Linux)
+
+```sh
+brew install LosEcher/tap/fmtguard
+brew install LosEcher/tap/sandbox-run
+brew install LosEcher/tap/verify-gate
+brew install LosEcher/tap/unirun
 ```
 
 Or use the helper script (installs all four into `~/.local/bin` by default):
@@ -67,15 +78,13 @@ cargo install --path crates/unirun
 
 ### From crates.io
 
-`sandbox-run-cli`, `fmtguard`, `unirun` are published on crates.io. For
-`verify-gate`, use the git/workspace install path until the 0.3.1 release is
-published (see [docs/CRATES_IO.md](docs/CRATES_IO.md)):
+All four tools are published on crates.io (see [docs/CRATES_IO.md](docs/CRATES_IO.md)):
 
 ```sh
 cargo install sandbox-run-cli   # binary: sandbox-run
 cargo install fmtguard
+cargo install verify-gate
 cargo install unirun
-cargo install --git https://github.com/LosEcher/delivery-guard --path crates/verify-gate
 ```
 
 ## Quick start

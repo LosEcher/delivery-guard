@@ -1,17 +1,16 @@
 # crates.io publishing
 
-## Current status (2026-12-29)
+## Current status (2026-12-29, updated after `verify-gate` 0.3.1 publish)
 
 | Crate (package name) | Version in this workspace | Latest on crates.io | Status |
 |---|---|---|---|
 | `sandbox-run-cli` (binary `sandbox-run`) | 0.1.3 | 0.1.3 | published |
 | `fmtguard` | 0.4.2 | 0.4.2 | published |
 | `unirun` | 0.5.0 | 0.5.0 | published |
-| `verify-gate` | 0.3.1 | 0.2.0 | **pending — needs maintainer token** |
+| `verify-gate` | 0.3.1 | 0.3.1 | published |
 
-`verify-gate` 0.3.1 exists in this repository (tests pass) but has not been
-uploaded to crates.io because no `CARGO_REGISTRY_TOKEN` was available during the
-launch. Until it is published, install it from git or the workspace:
+`verify-gate` 0.3.1 was published to crates.io on 2026-12-29 after the launch
+token gap was resolved; all four workspace crate versions match crates.io.
 
 ```sh
 cargo install --git https://github.com/LosEcher/delivery-guard --path crates/verify-gate

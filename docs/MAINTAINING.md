@@ -63,7 +63,7 @@ Run this monthly (or before each release):
    git push origin main
    ```
 
-4. Tag and push the tag (the release workflow builds 12 assets and creates the
+4. Tag and push the tag (the release workflow builds 28 assets and creates the
    GitHub Release):
 
    ```sh
@@ -71,7 +71,7 @@ Run this monthly (or before each release):
    git push origin v0.1.x
    ```
 
-5. Watch `.github/workflows/release.yml`; confirm all 12 assets exist and the
+5. Watch `.github/workflows/release.yml`; confirm all 28 assets exist and the
    smoke checks passed.
 6. Optionally publish crates (see [CRATES_IO.md](CRATES_IO.md)). Publishing needs
    a `CARGO_REGISTRY_TOKEN` held by a maintainer — never commit it.
